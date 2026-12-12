@@ -605,12 +605,12 @@ if filtered_summary.empty:
     st.warning("The current result filters contain no observations. Select at least one variable and snapshot.")
     st.stop()
 
-diagnostic_variable = st.selectbox(
-    "Select variable for snapshot IV and statistical diagnostics",
+analysis_variable = st.selectbox(
+    "Choose variable for analysis",
     options=filtered_ranking["variable"].tolist(),
     index=0,
-    key="diagnostic_variable",
-    help="The snapshot IV trend, homogeneity tests and segment ODR box plots below are all calculated for this selected variable."
+    key="analysis_variable",
+    help="This single selection controls the snapshot IV trend, segment totals, risk ranking, ODR trend and statistical diagnostics."
 )
 a,b,c,d=st.columns(4)
 a.metric("Variables in view",len(filtered_ranking))
@@ -629,12 +629,12 @@ with tabs[0]:
                labels={rank_col:rank_metric,"variable":""},title=f"{rank_metric} by variable")
     styled_plot(fig,max(350,60*len(rank_view)+100))
     st.dataframe(filtered_ranking.sort_values(rank_col,ascending=False),hide_index=True,use_container_width=True)
-    iv_view=filtered_summary[filtered_summary["variable"]==diagnostic_variable].copy()
+    iv_view=filtered_summary[filtered_summary["variable"]==analysis_variable].copy()
     iv_view=iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
     fig2=px.line(iv_view,x="snapshot_label",y="iv",markers=True,
                  labels={"snapshot_label":"Snapshot","iv":"Information value"},
-                 title=f"Information value across snapshots · {diagnostic_variable}")
-    fig2.update_traces(name=diagnostic_variable,showlegend=False)
+                 title=f"Information value across snapshots · {analysis_variable}")
+    fig2.update_traces(name=analysis_variable,showlegend=False)
     styled_plot(fig2)
     st.dataframe(
         iv_view[["snapshot","iv","population","segments"]].sort_values("snapshot"),
@@ -643,12 +643,8 @@ with tabs[0]:
 
     st.divider()
     section("Selected-variable segment performance", "Summarise segment volumes and defaults across the snapshots in view, assess observed risk ordering, and follow each segment's ODR over time.")
-    segment_variable = st.selectbox(
-        "Choose variable for segment performance",
-        options=filtered_ranking["variable"].tolist(),
-        index=filtered_ranking["variable"].tolist().index(diagnostic_variable),
-        key="segment_performance_variable"
-    )
+    segment_variable = analysis_variable
+    st.markdown(f"**Selected variable: `{segment_variable}`**")
     segment_data = filtered_detail[filtered_detail["variable"] == segment_variable].copy()
     if segment_data.empty:
         st.info("No segment-level results are available for this variable in the selected snapshots.")
@@ -780,7 +776,7 @@ with tabs[2]:
         st.dataframe(d.drop(columns=["snapshot_label","odr_pct"]),hide_index=True,use_container_width=True)
 with tabs[3]:
     section("Statistical validation", "For the variable selected above: test default-rate homogeneity overall and snapshot-wise, then compare each segment's ODR distribution across snapshots using one combined box plot.")
-    test_variable=diagnostic_variable
+    test_variable=analysis_variable
     st.markdown(f"**Selected variable: `{test_variable}`**")
     test_detail=detail[detail["variable"]==test_variable].copy()
 
