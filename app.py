@@ -10,7 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from sklearn.tree import DecisionTreeClassifier
-from scipy.stats import chi2_contingency
+from scipy.stats import chi2_contingency, chi2
 
 st.set_page_config(page_title="Portfolio Segmentation Studio", page_icon="📊", layout="wide")
 
@@ -1075,19 +1075,15 @@ variable=analysis_variable
 d=downstream_detail[downstream_detail["variable"]==variable].copy()
 d["snapshot_label"]=d["snapshot"].astype(str)
 d["odr_pct"]=d["odr"]*100
-chart_style=st.radio("Monitoring view",["Line chart","Stacked segment table"],horizontal=True,key="odr_view")
 cross=detect_crossovers(downstream_detail,variable)
-if chart_style=="Line chart":
-    fig=px.line(d,x="snapshot_label",y="odr_pct",color="segment",markers=True,
-                title=f"Snapshot-wise ODR · {variable}",
-                labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"})
-    if not cross.empty:
-        for snap in cross["to_snapshot"].astype(str).unique():
-            fig.add_vline(x=snap,line_dash="dot",line_color="#e05d64",opacity=.5)
-    styled_plot(fig,480)
-else:
-    pivot=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
-    st.dataframe(pivot.style.format("{:.2%}").background_gradient(cmap="RdYlGn_r",axis=None),use_container_width=True)
+# The segment ODR line chart is already shown immediately above in Manual
+# Segmentation Monitoring. Avoid rendering the same chart twice here.
+pivot=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
+st.markdown("**Snapshot-by-segment ODR table**")
+st.dataframe(
+    pivot.style.format("{:.2%}").background_gradient(cmap="RdYlGn_r",axis=None),
+    use_container_width=True
+)
 if show_heatmap:
     st.markdown("**ODR heatmap**")
     heat=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
@@ -1151,6 +1147,51 @@ else:
         hide_index=True,use_container_width=True
     )
     st.caption("A p-value below 0.05 indicates evidence against equal default rates across segments for that snapshot. Review expected counts before relying on the asymptotic p-value.")
+
+    st.markdown("### Chi-square statistic trend across snapshots")
+    st.caption("The line shows the snapshot-wise Pearson chi-square statistic. The dashed line is the 5% critical value for that snapshot's degrees of freedom; points above it indicate rejection of equal default rates at the 5% level.")
+    snap_tests["snapshot_label"]=snap_tests["snapshot"].astype(str)
+    snap_tests=snap_tests.sort_values("snapshot_label")
+    snap_tests["critical_value_5pct"]=snap_tests["degrees_freedom"].apply(
+        lambda df_value: float(chi2.ppf(0.95,df_value))
+    )
+    snap_tests["significance"]=np.where(
+        snap_tests["chi_square"]>snap_tests["critical_value_5pct"],
+        "Significant at 5%","Not significant at 5%"
+    )
+    chi_fig=go.Figure()
+    chi_fig.add_trace(go.Scatter(
+        x=snap_tests["snapshot_label"],y=snap_tests["chi_square"],
+        mode="lines+markers",name="Chi-square statistic",
+        customdata=np.column_stack([
+            snap_tests["p_value"],snap_tests["degrees_freedom"],
+            snap_tests["observations"],snap_tests["significance"]
+        ]),
+        hovertemplate="Snapshot: %{x}<br>Chi-square: %{y:.3f}<br>p-value: %{customdata[0]:.4g}<br>df: %{customdata[1]}<br>Observations: %{customdata[2]:,.0f}<br>%{customdata[3]}<extra></extra>"
+    ))
+    chi_fig.add_trace(go.Scatter(
+        x=snap_tests["snapshot_label"],y=snap_tests["critical_value_5pct"],
+        mode="lines",name="5% critical value",
+        line={"dash":"dash"},
+        hovertemplate="Snapshot: %{x}<br>5% critical value: %{y:.3f}<extra></extra>"
+    ))
+    chi_fig.update_layout(
+        title="Snapshot-wise chi-square statistic vs 5% critical value",
+        xaxis_title="Snapshot",yaxis_title="Pearson chi-square statistic",
+        legend_title="Measure",hovermode="x unified"
+    )
+    styled_plot(chi_fig,420)
+
+    st.markdown("**P-value trend across snapshots**")
+    pval_plot=snap_tests.copy()
+    pval_plot["minus_log10_p"]= -np.log10(np.maximum(pval_plot["p_value"].astype(float),1e-300))
+    pval_fig=px.line(
+        pval_plot,x="snapshot_label",y="minus_log10_p",markers=True,
+        labels={"snapshot_label":"Snapshot","minus_log10_p":"-log10(p-value)"},
+        title="Snapshot-wise significance trend"
+    )
+    pval_fig.add_hline(y=-np.log10(0.05),line_dash="dash",annotation_text="5% significance threshold")
+    styled_plot(pval_fig,340)
 
 st.markdown("### 2. Segment heterogeneity · ODR distribution across snapshots")
 st.caption("Each box represents the distribution of snapshot-level ODRs for one segment. All segments are shown together; individual snapshot observations are overlaid.")
