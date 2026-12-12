@@ -2,6 +2,7 @@ import io
 import html
 import json
 import math
+import re
 import tempfile
 from datetime import datetime
 
