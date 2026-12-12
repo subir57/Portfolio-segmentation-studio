@@ -1,4 +1,5 @@
 import io
+import html
 import json
 import math
 import tempfile
@@ -429,63 +430,86 @@ def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
 # --------------------------- Streamlit interface ---------------------------
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"], [data-testid="stApp"] {font-family:'DM Sans',sans-serif;}
-[data-testid="stAppViewContainer"] {background: #f5f7fb;}
-[data-testid="stSidebar"] {background:#101b32;}
-[data-testid="stSidebar"] * {color:#e7edf9;}
-[data-testid="stSidebar"] [data-baseweb="select"] * {color:#17233b;}
-[data-testid="stSidebar"] input {color:#17233b;}
-.block-container {padding-top:1.6rem;max-width:1500px;}
-h1,h2,h3 {font-family:'Manrope',sans-serif;letter-spacing:-.035em;color:#18243c;}
-h1 {font-size:2.15rem!important;font-weight:800!important;}
-h2 {font-size:1.35rem!important;}
-[data-testid="stMetric"] {background:#fff;border:1px solid #e6ebf3;border-radius:16px;padding:16px 18px;box-shadow:0 5px 18px rgba(16,35,66,.035);}
-[data-testid="stMetricLabel"] {color:#64748b;}
-[data-testid="stMetricValue"] {color:#172d56;font-weight:750;}
-[data-testid="stTabs"] [data-baseweb="tab-list"] {gap:8px;background:transparent;}
-[data-testid="stTabs"] button {border-radius:10px 10px 0 0;padding:10px 18px;}
-[data-testid="stTabs"] [aria-selected="true"] {color:#2056c7!important;border-bottom-color:#2056c7!important;}
-div.stButton>button[kind="primary"], div.stDownloadButton>button[kind="primary"] {background:#2559cf;border:none;border-radius:10px;font-weight:700;}
-div.stButton>button[kind="primary"]:hover {background:#1647b5;}
-[data-testid="stDataFrame"] {border:1px solid #e6ebf3;border-radius:12px;overflow:hidden;}
-.hero {background:linear-gradient(115deg,#102449 0%,#193c79 60%,#2863c9 100%);padding:27px 30px;border-radius:20px;color:#fff;margin-bottom:20px;}
-.hero h1 {color:#fff!important;margin:0 0 8px!important;}
-.hero p {color:#d5e4ff;margin:0;}
-.eyebrow {font-size:11px;letter-spacing:.16em;text-transform:uppercase;font-weight:800;color:#9dc1ff;margin-bottom:8px;}
-.section-kicker {font-size:12px;color:#64748b;text-transform:uppercase;letter-spacing:.12em;font-weight:700;margin-bottom:5px;}
-.section-desc {color:#64748b;margin-top:-5px;margin-bottom:15px;font-size:14px;}
-.panel {background:#fff;border:1px solid #e5eaf3;border-radius:15px;padding:17px 20px;margin:8px 0 16px;}
-.pill {display:inline-block;padding:5px 10px;border-radius:999px;background:#e7f1ff;color:#2056a9;font-size:12px;font-weight:700;margin-right:6px;}
-.sidebar-brand {font-size:22px;font-weight:800;letter-spacing:-.04em;margin:6px 0 2px;}
-.sidebar-sub {font-size:12px;color:#a6badc!important;margin-bottom:16px;}
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
+:root{--navy:#14233f;--blue:#3569d4;--ink:#1d2b43;--muted:#718096;--line:#e4eaf2;--canvas:#f4f7fb}
+html,body,[class*="css"],[data-testid="stApp"]{font-family:'DM Sans',sans-serif;color:var(--ink)}
+[data-testid="stAppViewContainer"]{background:radial-gradient(ellipse at 88% 0%,rgba(53,105,212,.07),transparent 28rem),var(--canvas)}
+[data-testid="stHeader"]{background:rgba(244,247,251,.86)}
+.block-container{padding-top:1.45rem;padding-bottom:3.5rem;max-width:1540px}
+h1,h2,h3,h4{font-family:'Manrope',sans-serif;letter-spacing:-.035em;color:var(--navy)}
+h1{font-size:2.15rem!important;font-weight:800!important}h2{font-size:1.42rem!important;font-weight:750!important}h3{font-size:1.12rem!important;font-weight:750!important}
+.hero{position:relative;overflow:hidden;background:linear-gradient(112deg,#101f39 0%,#1c3764 58%,#2859a8 100%);padding:30px 34px 27px;border:1px solid rgba(255,255,255,.12);border-radius:22px;color:#fff;margin:4px 0 26px;box-shadow:0 16px 38px rgba(19,39,73,.15)}
+.hero:after{content:"";position:absolute;width:330px;height:330px;right:-95px;top:-190px;border-radius:50%;border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 28px rgba(255,255,255,.035),0 0 0 58px rgba(255,255,255,.025)}
+.hero h1{color:#fff!important;margin:0 0 8px!important}.hero p{color:#d9e5f8;margin:0;font-size:15px;max-width:760px}
+.eyebrow{font-size:10px;letter-spacing:.18em;text-transform:uppercase;font-weight:800;color:#9fc2ff;margin-bottom:9px}
+.hero-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:19px}.hero-chip{display:inline-flex;align-items:center;padding:6px 11px;border-radius:999px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);color:#edf4ff;font-size:11px;font-weight:700}
+.section-header{display:flex;align-items:flex-start;gap:13px;margin:29px 0 16px;padding:0 0 12px;border-bottom:1px solid var(--line)}
+.section-marker{flex:0 0 34px;height:34px;display:flex;align-items:center;justify-content:center;border-radius:11px;background:#e9f0ff;color:#2d5fc5;font-size:12px;font-weight:800}
+.section-title{color:var(--navy);font-family:'Manrope',sans-serif;font-size:19px;line-height:1.25;font-weight:800;letter-spacing:-.035em}
+.section-desc{color:var(--muted);margin-top:5px;margin-bottom:0;font-size:13px;line-height:1.5}
+[data-testid="stMetric"]{background:#fff;border:1px solid var(--line);border-radius:15px;padding:15px 18px;box-shadow:0 5px 16px rgba(25,45,78,.035);min-height:100px}
+[data-testid="stMetricLabel"]{color:#728198;font-size:12px;font-weight:650}[data-testid="stMetricValue"]{color:var(--navy);font-weight:800;letter-spacing:-.035em}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#101d34 0%,#172b4d 100%);border-right:1px solid rgba(255,255,255,.06)}
+[data-testid="stSidebar"] *{color:#e8effb}[data-testid="stSidebar"] [data-baseweb="select"] *{color:#1d2b43}[data-testid="stSidebar"] input{color:#1d2b43}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p{color:#b8c7df}
+.sidebar-brand{font-size:21px;font-weight:800;letter-spacing:-.045em;margin:7px 0 3px;color:#fff}.sidebar-sub{font-size:11px;color:#9fb2d0!important;margin-bottom:20px}
+[data-testid="stSidebar"] h4{color:#9dbcf0!important;font-size:10px!important;letter-spacing:.13em;text-transform:uppercase;margin-top:18px}
+[data-testid="stSidebar"] [data-testid="stFileUploader"]{background:rgba(255,255,255,.055);border:1px dashed rgba(198,216,246,.3);border-radius:13px;padding:9px}
+[data-baseweb="select"]>div,[data-baseweb="input"]>div,[data-baseweb="textarea"]>div{border-radius:10px!important;border-color:#dce4ef!important;background:#fff!important}
+[data-testid="stMultiSelect"] [data-baseweb="tag"]{background:#eaf1ff;border:1px solid #d5e2ff;border-radius:7px}
+.stButton>button,.stDownloadButton>button{border-radius:10px!important;font-weight:700!important;min-height:42px;transition:all .16s ease}
+.stButton>button[kind="primary"],.stDownloadButton>button[kind="primary"]{background:linear-gradient(100deg,#2859c7,#3975df)!important;border:0!important;color:#fff!important;box-shadow:0 5px 13px rgba(42,91,196,.18)}
+.stButton>button[kind="primary"]:hover,.stDownloadButton>button[kind="primary"]:hover{filter:brightness(.96);transform:translateY(-1px)}
+[data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
+[data-testid="stExpander"]{background:rgba(255,255,255,.82);border:1px solid var(--line);border-radius:12px}
+[data-testid="stExpander"] summary{font-weight:650;color:#2b3e5b}[data-testid="stAlert"]{border-radius:12px}
+[data-testid="stPlotlyChart"]{background:#fff;border:1px solid var(--line);border-radius:15px;padding:7px 7px 0;box-shadow:0 4px 15px rgba(25,45,78,.025)}
+[data-testid="stProgress"]>div>div{background:#3569d4}hr{border-color:var(--line);margin:24px 0}
+.pill{display:inline-block;padding:5px 10px;border-radius:999px;background:#e7f1ff;color:#2056a9;font-size:12px;font-weight:700;margin-right:6px}
+.panel{background:#fff;border:1px solid var(--line);border-radius:15px;padding:18px 20px;margin:8px 0 16px;box-shadow:0 5px 16px rgba(25,45,78,.03)}
+@media(max-width:800px){.block-container{padding-left:1rem;padding-right:1rem}.hero{padding:23px 21px;border-radius:17px}.hero h1{font-size:1.7rem!important}.section-title{font-size:17px}}
 </style>
 """, unsafe_allow_html=True)
 
 def section(title, description=None):
-    st.subheader(title)
-    if description:
-        st.markdown(f'<div class="section-desc">{description}</div>', unsafe_allow_html=True)
+    match = re.match(r"^\s*(\d{1,2})\s*[·./-]\s*(.*)$", str(title))
+    marker = match.group(1) if match else "◆"
+    display_title = match.group(2) if match else str(title)
+    safe_title = html.escape(display_title)
+    safe_description = html.escape(str(description)) if description else ""
+    description_html = f'<div class="section-desc">{safe_description}</div>' if safe_description else ""
+    st.markdown(
+        f'<div class="section-header"><div class="section-marker">{marker}</div>'
+        f'<div><div class="section-title">{safe_title}</div>{description_html}</div></div>',
+        unsafe_allow_html=True
+    )
 
 def styled_plot(fig, height=420):
     fig.update_layout(
         template="plotly_white", height=height,
         font=dict(family="DM Sans, Arial", color="#253858"),
-        title=dict(font=dict(size=17)),
-        margin=dict(l=20,r=25,t=60,b=30),
-        legend=dict(orientation="h", yanchor="bottom",y=1.02,xanchor="right",x=1),
+        margin=dict(l=28,r=28,t=68,b=42),
+        title=dict(font=dict(size=16, color="#20385f"), x=0.02, xanchor="left"),
+        legend=dict(orientation="h", yanchor="bottom",y=1.03,xanchor="right",x=1,
+                    bgcolor="rgba(255,255,255,.72)",font=dict(size=11)),
         hovermode="x unified",
         plot_bgcolor="#ffffff", paper_bgcolor="#ffffff",
-        xaxis=dict(showgrid=False), yaxis=dict(gridcolor="#edf1f7")
+        xaxis=dict(showgrid=False, linecolor="#e4eaf2", tickfont=dict(size=11)),
+        yaxis=dict(gridcolor="#edf1f7", zeroline=False, tickfont=dict(size=11))
     )
     st.plotly_chart(fig, use_container_width=True)
 
 st.markdown("""
 <div class="hero">
-  <div class="eyebrow">Risk analytics / automated discovery</div>
+  <div class="eyebrow">Credit risk analytics workspace</div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Discover risk segments, rank predictive variables, and monitor ODR across snapshots.</p>
-  <div style="margin-top:17px"><span class="pill">Recursive CART</span><span class="pill">Snapshot IV</span><span class="pill">Pairwise crossover alerts</span></div>
+  <p>Discover risk differentiation, assess predictive strength and monitor portfolio behaviour across reporting snapshots.</p>
+  <div class="hero-meta">
+    <span class="hero-chip">◈ Recursive CART segmentation</span>
+    <span class="hero-chip">↗ Snapshot IV analysis</span>
+    <span class="hero-chip">⌁ ODR stability monitoring</span>
+    <span class="hero-chip">▦ Statistical validation</span>
+  </div>
 </div>
 """, unsafe_allow_html=True)
 
