@@ -682,38 +682,6 @@ if run:
     detail=pd.DataFrame(details)
     mapping=pd.DataFrame(mappings)
 
-    # Reapply any manually approved segmentation rules to new analysis runs in this session.
-    saved_rules=st.session_state.get("manual_segmentation_rules",{})
-    for rule_variable,rule in saved_rules.items():
-        if rule_variable not in selected_variables or rule_variable not in overrides:
-            continue
-        rule_summaries=[]
-        rule_details=[]
-        rule_mappings=[]
-        rule_category_map=pd.DataFrame(rule.get("category_mapping",[]))
-        for snap in selected_snapshots:
-            try:
-                sr,dr,mr=apply_manual_snapshot_segmentation(
-                    data,rule_variable,overrides[rule_variable],target_col,snapshot_col,snap,
-                    default_value,rule.get("missing_target","Keep separate"),
-                    numeric_cutoffs=rule.get("numeric_cutoffs"),
-                    category_mapping=rule_category_map if not rule_category_map.empty else None
-                )
-                rule_summaries.append(sr)
-                rule_details.extend(dr)
-                rule_mappings.extend(mr)
-            except Exception as exc:
-                errors.append(f"{rule_variable} manual rule on {snap}: {exc}")
-        if rule_summaries:
-            summary=summary[summary["variable"]!=rule_variable]
-            detail=detail[detail["variable"]!=rule_variable]
-            if not mapping.empty:
-                mapping=mapping[mapping["variable"]!=rule_variable]
-            summary=pd.concat([summary,pd.DataFrame(rule_summaries)],ignore_index=True)
-            detail=pd.concat([detail,pd.DataFrame(rule_details)],ignore_index=True)
-            if rule_mappings:
-                mapping=pd.concat([mapping,pd.DataFrame(rule_mappings)],ignore_index=True)
-
     ranking=summary.groupby(["variable","type"],as_index=False).agg(
         mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
         snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
@@ -1025,31 +993,44 @@ if st.button("Apply segment definition to all selected snapshots",type="primary"
         updated_detail=pd.concat([updated_detail,pd.DataFrame(new_details)],ignore_index=True)
         if new_mappings:
             updated_mapping=pd.concat([updated_mapping,pd.DataFrame(new_mappings)],ignore_index=True)
-        updated_ranking=updated_summary.groupby(["variable","type"],as_index=False).agg(
-            mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
-            snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
-        ).sort_values("mean_iv",ascending=False).reset_index(drop=True)
-        updated_ranking.insert(0,"rank",range(1,len(updated_ranking)+1))
-        st.session_state["results"]={
-            "summary":updated_summary,"detail":updated_detail,
-            "mapping":updated_mapping,"ranking":updated_ranking,"config":config_key
+        # Keep manual outputs separate. Do not overwrite the original results used
+        # by any section above Manual Segment Adjustments.
+        manual_results=st.session_state.get("manual_results_by_variable",{})
+        manual_results[variable]={
+            "summary":pd.concat([
+                summary[summary["variable"]!=variable],
+                pd.DataFrame(new_summaries)
+            ],ignore_index=True),
+            "detail":pd.concat([
+                detail[detail["variable"]!=variable],
+                pd.DataFrame(new_details)
+            ],ignore_index=True),
+            "mapping":pd.concat([
+                mapping[mapping["variable"]!=variable] if not mapping.empty else mapping,
+                pd.DataFrame(new_mappings)
+            ],ignore_index=True)
         }
-        rules=st.session_state.get("manual_segmentation_rules",{})
-        rules[variable]={
-            "missing_target":missing_target,
-            "numeric_cutoffs":numeric_cutoffs,
-            "category_mapping":category_editor.to_dict("records") if category_editor is not None else None
-        }
-        st.session_state["manual_segmentation_rules"]=rules
-        st.session_state[f"manual_rule_applied_{variable}"]=True
-        st.success(f"Manual segment definition applied consistently to {len(variable_snapshots)} selected snapshots.")
+        st.session_state["manual_results_by_variable"]=manual_results
+        st.success(f"Manual segment definition applied to {len(variable_snapshots)} selected snapshots. Earlier sections and charts remain unchanged.")
         st.rerun()
     except Exception as exc:
         st.error(f"Could not apply manual adjustments: {exc}")
 
+# From this point downward only, use manual segment results when the user has
+# applied a manual definition. All preceding charts/tables retain original results.
+active_manual=st.session_state.get("manual_results_by_variable",{}).get(variable)
+if active_manual:
+    downstream_summary=active_manual["summary"]
+    downstream_detail=active_manual["detail"]
+    downstream_mapping=active_manual["mapping"]
+else:
+    downstream_summary=summary
+    downstream_detail=detail
+    downstream_mapping=mapping
+
 section("Manual segmentation monitoring", "After applying the manual rule, review IV, segment ODR and account share across snapshots.")
-manual_summary=summary[summary["variable"]==variable].copy()
-manual_detail=detail[detail["variable"]==variable].copy()
+manual_summary=downstream_summary[downstream_summary["variable"]==variable].copy()
+manual_detail=downstream_detail[downstream_detail["variable"]==variable].copy()
 manual_summary=manual_summary.sort_values("snapshot",key=lambda col:col.astype(str))
 manual_detail=manual_detail.copy()
 manual_detail["snapshot_label"]=manual_detail["snapshot"].astype(str)
@@ -1091,11 +1072,11 @@ st.caption("Each snapshot sums to 100%. Segment shares are calculated from the a
 
 section("ODR monitoring", "Monitor segment-level default rates across snapshots.")
 variable=analysis_variable
-d=detail[detail["variable"]==variable].copy()
+d=downstream_detail[downstream_detail["variable"]==variable].copy()
 d["snapshot_label"]=d["snapshot"].astype(str)
 d["odr_pct"]=d["odr"]*100
 chart_style=st.radio("Monitoring view",["Line chart","Stacked segment table"],horizontal=True,key="odr_view")
-cross=detect_crossovers(detail,variable)
+cross=detect_crossovers(downstream_detail,variable)
 if chart_style=="Line chart":
     fig=px.line(d,x="snapshot_label",y="odr_pct",color="segment",markers=True,
                 title=f"Snapshot-wise ODR · {variable}",
@@ -1125,7 +1106,7 @@ section("Statistical validation", "Review overall and snapshot-wise homogeneity 
 section("Statistical validation", "For the variable selected above: test default-rate homogeneity overall and snapshot-wise, then compare each segment's ODR distribution across snapshots using one combined box plot.")
 test_variable=analysis_variable
 st.markdown(f"**Selected variable: `{test_variable}`**")
-test_detail=detail[detail["variable"]==test_variable].copy()
+test_detail=downstream_detail[downstream_detail["variable"]==test_variable].copy()
 
 st.markdown("### 1. Homogeneity test · Pearson chi-square")
 st.caption("Null hypothesis: the default proportion is equal across all segments. Alternative: at least one segment has a different default proportion.")
@@ -1241,12 +1222,12 @@ section("Export analysis package","Download all calculated results as a multi-sh
 output=io.BytesIO()
 with pd.ExcelWriter(output,engine="openpyxl") as writer:
     ranking.to_excel(writer,sheet_name="IV_Ranking",index=False)
-    summary.to_excel(writer,sheet_name="Snapshot_IV",index=False)
-    detail.to_excel(writer,sheet_name="Segment_Detail",index=False)
-    mapping.to_excel(writer,sheet_name="Cutoffs_Category_Map",index=False)
+    downstream_summary.to_excel(writer,sheet_name="Snapshot_IV",index=False)
+    downstream_detail.to_excel(writer,sheet_name="Segment_Detail",index=False)
+    downstream_mapping.to_excel(writer,sheet_name="Cutoffs_Category_Map",index=False)
     cross_all=[]
     for v in ranking["variable"]:
-        x=detect_crossovers(detail,v)
+        x=detect_crossovers(downstream_detail,v)
         if not x.empty:
             x.insert(0,"variable",v)
             cross_all.append(x)
@@ -1254,7 +1235,7 @@ with pd.ExcelWriter(output,engine="openpyxl") as writer:
         pd.concat(cross_all,ignore_index=True).to_excel(writer,sheet_name="Crossovers",index=False)
     homogeneity_rows=[]
     for v in ranking["variable"]:
-        vd=detail[detail["variable"]==v]
+        vd=downstream_detail[downstream_detail["variable"]==v]
         overall_test=homogeneity_chi_square(vd)
         if overall_test is not None:
             homogeneity_rows.append({"variable":v,"scope":"Overall pooled","snapshot":"All",**{k:overall_test[k] for k in ["chi_square","p_value","degrees_freedom","segments_tested","observations","minimum_expected_count","expected_below_5_cells"]}})
