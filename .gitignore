@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Local data and generated outputs
+data/
+*.csv
+*.xlsx
+*.xls
+*.sas7bdat
+*.parquet
+*.pkl
+*.pickle
+portfolio_segmentation_results.xlsx
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
