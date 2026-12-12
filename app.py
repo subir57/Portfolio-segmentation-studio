@@ -585,6 +585,37 @@ if not pd.api.types.is_datetime64_any_dtype(data[snapshot_col]):
         if parsed.notna().mean()>.95:
             data[snapshot_col]=parsed.dt.strftime("%Y-%m-%d")
 
+# Portfolio ODR trend across snapshots (uses the selected target/default value).
+odr_source = data[[snapshot_col, target_col]].dropna(subset=[snapshot_col, target_col]).copy()
+if not odr_source.empty:
+    snapshot_odr = (
+        odr_source.assign(__default=(odr_source[target_col] == default_value).astype(int))
+        .groupby(snapshot_col, dropna=True)
+        .agg(total_observations=("__default", "size"),
+             total_defaults=("__default", "sum"))
+        .reset_index()
+    )
+    snapshot_odr["odr"] = snapshot_odr["total_defaults"] / snapshot_odr["total_observations"]
+    snapshot_odr = snapshot_odr.sort_values(snapshot_col, key=lambda col: col.astype(str))
+    snapshot_odr["snapshot_label"] = snapshot_odr[snapshot_col].astype(str)
+    st.markdown("**Portfolio ODR across snapshots**")
+    odr_snapshot_fig = px.line(
+        snapshot_odr,
+        x="snapshot_label",
+        y="odr",
+        markers=True,
+        custom_data=["total_observations", "total_defaults"],
+        labels={"snapshot_label": "Snapshot", "odr": "Portfolio ODR"},
+        title="Portfolio observed default rate by snapshot"
+    )
+    odr_snapshot_fig.update_yaxes(tickformat=".2%")
+    odr_snapshot_fig.update_traces(
+        hovertemplate="Snapshot: %{x}<br>ODR: %{y:.2%}<br>Observations: %{customdata[0]:,}<br>Defaults: %{customdata[1]:,}<extra></extra>"
+    )
+    styled_plot(odr_snapshot_fig, 360)
+else:
+    st.info("No valid target and snapshot observations are available to plot portfolio ODR.")
+
 auto=classify_columns(data,target_col,snapshot_col)
 candidate_cols=list(auto)
 type_options=["continuous","categorical","date","identifier","constant","exclude"]
@@ -787,70 +818,94 @@ else:
         .sort_values(["segment","snapshot"]).style.format({"odr":"{:.2%}"}),
         hide_index=True,use_container_width=True
     )
-section("Segment explorer and manual adjustments", "Inspect cut-offs and category mappings, then manually adjust missing-value treatment or segment definitions.")
+section("Segment explorer and manual adjustments", "Overall portfolio results across all selected snapshots for the chosen variable. Snapshot-specific controls are retained only for manual adjustments.")
 variable=analysis_variable
-sub=summary[summary["variable"]==variable]
+sub=summary[summary["variable"]==variable].copy()
+variable_detail=detail[detail["variable"]==variable].copy()
 snapshots=sorted(sub["snapshot"].unique(),key=str)
-selected=st.selectbox("Snapshot",snapshots,format_func=str,key="explore_snapshot")
-one=sub[sub["snapshot"]==selected].iloc[0]
-c1,c2,c3=st.columns(3)
-c1.metric("Snapshot IV",f"{one['iv']:.4f}")
-c2.metric("Portfolio observations",f"{int(one['population']):,}")
-c3.metric("Segments found",int(one["segments"]))
-seg=detail[(detail["variable"]==variable)&(detail["snapshot"]==selected)].copy()
-seg["odr_pct"]=seg["odr"]*100
+
+# Aggregate the selected variable over all snapshots in scope.
+total_observations=int(sub["population"].sum())
+total_defaults=int(sub["defaults"].sum()) if "defaults" in sub.columns else int(variable_detail["defaults"].sum())
+overall_odr=total_defaults/total_observations if total_observations else np.nan
+mean_snapshot_iv=float(np.average(sub["iv"],weights=sub["population"])) if total_observations else np.nan
+c1,c2,c3,c4=st.columns(4)
+c1.metric("Population-weighted mean snapshot IV",f"{mean_snapshot_iv:.4f}" if pd.notna(mean_snapshot_iv) else "—")
+c2.metric("Total portfolio observations",f"{total_observations:,}")
+c3.metric("Total defaults",f"{total_defaults:,}")
+c4.metric("Overall portfolio ODR",f"{overall_odr:.2%}" if pd.notna(overall_odr) else "—")
+
+st.caption("Portfolio totals are account-snapshot observations summed over all selected snapshots. The same account may appear in multiple snapshots.")
+st.warning("Segments are independently refitted in each snapshot. Aggregating S1, S2, etc. across time is descriptive only; the same segment label may have different cut-offs in different snapshots.")
+
+# Aggregate segment counts/defaults over the selected snapshots.
+overall_seg=(variable_detail.groupby("segment",dropna=False)
+             .agg(count=("count","sum"),defaults=("defaults","sum"))
+             .reset_index())
+overall_seg["odr"]=np.where(overall_seg["count"]>0,overall_seg["defaults"]/overall_seg["count"],np.nan)
+overall_seg["population_share"]=overall_seg["count"]/overall_seg["count"].sum() if overall_seg["count"].sum() else 0
+overall_seg["odr_pct"]=overall_seg["odr"]*100
+
 metric_choice=st.radio("Segment chart metric",["ODR","Account count","Population share"],horizontal=True,key="explorer_metric")
-metric_map={"ODR":("odr_pct","ODR (%)"),"Account count":("count","Accounts"),"Population share":("population_share","Population share")}
+metric_map={"ODR":("odr_pct","ODR (%)"),"Account count":("count","Account-snapshot observations"),"Population share":("population_share","Population share")}
 y_col,y_label=metric_map[metric_choice]
-if metric_choice=="ODR":
-    seg["odr_pct"]=seg["odr"]*100
-fig=px.bar(seg,x="segment",y=y_col,text_auto=".2f" if metric_choice!="Account count" else True,color="segment",
-           title=f"{metric_choice} by segment",labels={y_col:y_label,"segment":"Segment"})
+fig=px.bar(overall_seg,x="segment",y=y_col,text_auto=".2f" if metric_choice!="Account count" else True,color="segment",
+           title=f"Overall {metric_choice} by segment across selected snapshots",
+           labels={y_col:y_label,"segment":"Segment"})
 fig.update_layout(showlegend=False)
 if metric_choice=="Population share":
     fig.update_yaxes(tickformat=".0%")
-styled_plot(fig,340)
-display_cols=["segment","count","defaults","odr","population_share","iv_contribution"]
+styled_plot(fig,360)
+display_cols=["segment","count","defaults","odr","population_share"]
 if not show_population:
     display_cols.remove("population_share")
-st.dataframe(seg[display_cols],hide_index=True,use_container_width=True)
-st.markdown("**Decision boundaries / category mapping**")
+st.dataframe(overall_seg[display_cols].style.format({"odr":"{:.2%}","population_share":"{:.2%}"}),
+             hide_index=True,use_container_width=True)
+
+st.markdown("**Decision boundaries / category mapping across snapshots**")
 if not mapping.empty:
-    mp=mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)]
-    if not mp.empty: st.dataframe(mp,hide_index=True,use_container_width=True)
-    else: st.info("No split mapping for this snapshot.")
-else: st.info("No cut-off mapping was generated.")
+    mp=mapping[mapping["variable"]==variable].copy()
+    if not mp.empty:
+        st.dataframe(mp.sort_values("snapshot",key=lambda col:col.astype(str)),hide_index=True,use_container_width=True)
+    else:
+        st.info("No split mapping was generated for this variable.")
+else:
+    st.info("No cut-off mapping was generated.")
 
 if overrides.get(variable, "continuous") == "continuous":
-    st.markdown("**Segment-level numeric intervals**")
-    raw_values = pd.to_numeric(data.loc[data[snapshot_col] == selected, variable], errors="coerce")
-    raw_values = raw_values.dropna()
-    cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
-    cut_values = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist()) if not cut_rows.empty else []
-    if len(raw_values):
-        edges = [-np.inf] + cut_values + [np.inf]
-        labels = [f"S{i}" for i in range(1,len(edges))]
-        assigned = pd.cut(raw_values, bins=edges, labels=labels, include_lowest=True)
-        interval_rows = []
-        for i, label in enumerate(labels):
-            vals_in_bin = raw_values[assigned.astype(str)==label]
+    st.markdown("**Segment-level numeric intervals by snapshot**")
+    interval_rows=[]
+    for snap in snapshots:
+        raw_values=pd.to_numeric(data.loc[data[snapshot_col]==snap,variable],errors="coerce").dropna()
+        cut_rows=mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==snap)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
+        cut_values=sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist()) if not cut_rows.empty else []
+        if raw_values.empty:
+            continue
+        edges=[-np.inf]+cut_values+[np.inf]
+        labels=[f"S{i}" for i in range(1,len(edges))]
+        assigned=pd.cut(raw_values,bins=edges,labels=labels,include_lowest=True)
+        for i,label in enumerate(labels):
+            vals_in_bin=raw_values[assigned.astype(str)==label]
             if len(vals_in_bin):
                 interval_rows.append({
-                    "segment":label,
-                    "lower_cut": "-∞" if i==0 else cut_values[i-1],
-                    "upper_cut": "∞" if i==len(labels)-1 else cut_values[i],
+                    "snapshot":snap,"segment":label,
+                    "lower_cut":"-∞" if i==0 else cut_values[i-1],
+                    "upper_cut":"∞" if i==len(labels)-1 else cut_values[i],
                     "observed_min":float(vals_in_bin.min()),
                     "observed_max":float(vals_in_bin.max()),
                     "count":int(len(vals_in_bin))
                 })
-        if interval_rows:
-            st.dataframe(pd.DataFrame(interval_rows),hide_index=True,use_container_width=True)
+    if interval_rows:
+        st.dataframe(pd.DataFrame(interval_rows),hide_index=True,use_container_width=True)
     else:
-        st.info("No non-missing numeric values are available for this snapshot.")
+        st.info("No non-missing numeric values are available in the selected snapshots.")
 
 st.divider()
-section("Manual segment adjustments", "Adjust the selected variable for this snapshot. Changes recalculate segment counts, defaults, ODR and IV for this snapshot.")
-st.warning("Manual changes apply to the selected variable and snapshot only. Other variables and snapshots remain unchanged.")
+
+section("Manual segment adjustments", "Choose a snapshot when you need to edit its cut-offs, category assignments or Missing treatment.")
+st.warning("Manual changes apply to the selected variable and snapshot only. Other snapshots and variables remain unchanged.")
+selected=st.selectbox("Snapshot to adjust",snapshots,format_func=str,key="manual_adjust_snapshot")
+seg=variable_detail[variable_detail["snapshot"]==selected].copy()
 current_seg = seg["segment"].astype(str).tolist()
 missing_choices = ["Keep separate"] + [x for x in current_seg if x != "Missing"]
 missing_target = st.selectbox(
