@@ -681,6 +681,39 @@ if run:
         st.stop()
     detail=pd.DataFrame(details)
     mapping=pd.DataFrame(mappings)
+
+    # Reapply any manually approved segmentation rules to new analysis runs in this session.
+    saved_rules=st.session_state.get("manual_segmentation_rules",{})
+    for rule_variable,rule in saved_rules.items():
+        if rule_variable not in selected_variables or rule_variable not in overrides:
+            continue
+        rule_summaries=[]
+        rule_details=[]
+        rule_mappings=[]
+        rule_category_map=pd.DataFrame(rule.get("category_mapping",[]))
+        for snap in selected_snapshots:
+            try:
+                sr,dr,mr=apply_manual_snapshot_segmentation(
+                    data,rule_variable,overrides[rule_variable],target_col,snapshot_col,snap,
+                    default_value,rule.get("missing_target","Keep separate"),
+                    numeric_cutoffs=rule.get("numeric_cutoffs"),
+                    category_mapping=rule_category_map if not rule_category_map.empty else None
+                )
+                rule_summaries.append(sr)
+                rule_details.extend(dr)
+                rule_mappings.extend(mr)
+            except Exception as exc:
+                errors.append(f"{rule_variable} manual rule on {snap}: {exc}")
+        if rule_summaries:
+            summary=summary[summary["variable"]!=rule_variable]
+            detail=detail[detail["variable"]!=rule_variable]
+            if not mapping.empty:
+                mapping=mapping[mapping["variable"]!=rule_variable]
+            summary=pd.concat([summary,pd.DataFrame(rule_summaries)],ignore_index=True)
+            detail=pd.concat([detail,pd.DataFrame(rule_details)],ignore_index=True)
+            if rule_mappings:
+                mapping=pd.concat([mapping,pd.DataFrame(rule_mappings)],ignore_index=True)
+
     ranking=summary.groupby(["variable","type"],as_index=False).agg(
         mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
         snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
@@ -902,93 +935,160 @@ if overrides.get(variable, "continuous") == "continuous":
 
 st.divider()
 
-section("Manual segment adjustments", "Choose a snapshot when you need to edit its cut-offs, category assignments or Missing treatment.")
-st.warning("Manual changes apply to the selected variable and snapshot only. Other snapshots and variables remain unchanged.")
-selected=st.selectbox("Snapshot to adjust",snapshots,format_func=str,key="manual_adjust_snapshot")
-seg=variable_detail[variable_detail["snapshot"]==selected].copy()
-current_seg = seg["segment"].astype(str).tolist()
-missing_choices = ["Keep separate"] + [x for x in current_seg if x != "Missing"]
-missing_target = st.selectbox(
+section("Manual segment adjustments", "Define one segmentation rule for the selected variable. The same rule will be applied to every selected snapshot and used by the downstream monitoring and validation.")
+st.info("There is no snapshot selector here. Once applied, these segment definitions replace the automatic segments for this variable across all snapshots currently included in the results.")
+variable_snapshots=sorted(variable_detail["snapshot"].dropna().unique(),key=str)
+missing_segments=sorted(variable_detail["segment"].astype(str).unique().tolist())
+missing_choices=["Keep separate"]+[x for x in missing_segments if x!="Missing"]
+missing_target=st.selectbox(
     "Missing-value treatment",
     options=missing_choices,
-    index=0 if "Missing" in current_seg else 0,
-    help="Choose whether missing observations remain in a separate Missing segment or are merged into an existing segment.",
-    key=f"missing_merge_{variable}_{str(selected)}"
+    index=0,
+    help="Keep missing values in a separate segment or merge them into an existing segment.",
+    key=f"missing_merge_global_{variable}"
 )
 
-numeric_cutoffs = None
-category_editor = None
-if overrides.get(variable, "continuous") == "continuous":
+numeric_cutoffs=None
+category_editor=None
+if overrides.get(variable,"continuous")=="continuous":
     st.markdown("**Manually adjust numeric segment cut-offs**")
-    current_cuts = []
-    if not mapping.empty:
-        cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["cutoff"].notna()]
-        current_cuts = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist())
-    cuts_text = st.text_input(
+    # Start with the cut-offs from the first selected snapshot; the entered values
+    # will be applied consistently to every selected snapshot.
+    current_cuts=[]
+    if not mapping.empty and "cutoff" in mapping.columns and variable_snapshots:
+        cut_rows=mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==variable_snapshots[0])&mapping["cutoff"].notna()]
+        current_cuts=sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist())
+    cuts_text=st.text_input(
         "Cut-offs (comma-separated, ascending)",
         value=", ".join(f"{x:.8g}" for x in current_cuts),
-        help="Enter boundaries between S1, S2, etc. Example: 0.25, 0.60 creates three intervals.",
-        key=f"manual_cuts_{variable}_{str(selected)}"
+        help="These same cut-offs will define S1, S2, etc. in every selected snapshot.",
+        key=f"manual_cuts_global_{variable}"
     )
     try:
-        numeric_cutoffs = [] if not cuts_text.strip() else [float(x.strip()) for x in cuts_text.split(",")]
-        if numeric_cutoffs != sorted(numeric_cutoffs) or len(numeric_cutoffs) != len(set(numeric_cutoffs)):
+        numeric_cutoffs=[] if not cuts_text.strip() else [float(x.strip()) for x in cuts_text.split(",")]
+        if numeric_cutoffs!=sorted(numeric_cutoffs) or len(numeric_cutoffs)!=len(set(numeric_cutoffs)):
             st.error("Cut-offs must be unique and in ascending order.")
-            numeric_cutoffs = None
+            numeric_cutoffs=None
     except ValueError:
         st.error("Enter numeric cut-offs separated by commas.")
-        numeric_cutoffs = None
+        numeric_cutoffs=None
 else:
     st.markdown("**Manually assign categories to segments**")
+    # Show all categories occurring in any selected snapshot, not just one month.
+    category_values=sorted(
+        data.loc[data[snapshot_col].isin(variable_snapshots),variable].dropna().astype(str).unique().tolist()
+    )
+    existing_category_map={}
     if not mapping.empty and "category" in mapping.columns:
-        category_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["category"].notna()&(mapping["category"]!="<Missing values>")].copy()
-    else:
-        category_rows = pd.DataFrame(columns=["category","segment"])
+        prior=mapping[(mapping["variable"]==variable)&mapping["category"].notna()&(mapping["category"]!="<Missing values>")]
+        for _,row in prior.iterrows():
+            existing_category_map.setdefault(str(row["category"]),str(row["segment"]))
+    category_rows=pd.DataFrame({
+        "category":category_values,
+        "segment":[existing_category_map.get(cat,"S1") for cat in category_values]
+    })
     if not category_rows.empty:
-        category_editor = st.data_editor(
-            category_rows[["category","segment"]].drop_duplicates().sort_values("category"),
+        category_editor=st.data_editor(
+            category_rows,
             hide_index=True,use_container_width=True,
             column_config={
                 "category":st.column_config.TextColumn("Category",disabled=True),
                 "segment":st.column_config.TextColumn("Assigned segment")
             },
-            key=f"category_adjust_{variable}_{str(selected)}"
+            key=f"category_adjust_global_{variable}"
         )
     else:
-        st.info("No category mapping is available to edit for this snapshot.")
+        st.info("No non-missing categories are available in the selected snapshots.")
 
-if st.button("Apply manual segment adjustments",type="primary",key=f"apply_manual_{variable}_{str(selected)}"):
+if st.button("Apply segment definition to all selected snapshots",type="primary",key=f"apply_manual_global_{variable}"):
     try:
-        if overrides.get(variable, "continuous") == "continuous" and numeric_cutoffs is None:
+        if not variable_snapshots:
+            raise ValueError("No selected snapshots are available.")
+        if overrides.get(variable,"continuous")=="continuous" and numeric_cutoffs is None:
             raise ValueError("Please correct the cut-off values before applying.")
-        summary_row, detail_rows, mapping_rows = apply_manual_snapshot_segmentation(
-            data, variable, overrides[variable], target_col, snapshot_col, selected,
-            default_value, missing_target,
-            numeric_cutoffs=numeric_cutoffs, category_mapping=category_editor
-        )
-        updated_summary = summary.copy()
-        updated_detail = detail.copy()
-        updated_mapping = mapping.copy()
-        updated_summary = updated_summary[~((updated_summary["variable"]==variable)&(updated_summary["snapshot"]==selected))]
-        updated_detail = updated_detail[~((updated_detail["variable"]==variable)&(updated_detail["snapshot"]==selected))]
-        if not updated_mapping.empty:
-            updated_mapping = updated_mapping[~((updated_mapping["variable"]==variable)&(updated_mapping["snapshot"]==selected))]
-        updated_summary = pd.concat([updated_summary,pd.DataFrame([summary_row])],ignore_index=True)
-        updated_detail = pd.concat([updated_detail,pd.DataFrame(detail_rows)],ignore_index=True)
-        updated_mapping = pd.concat([updated_mapping,pd.DataFrame(mapping_rows)],ignore_index=True)
-        updated_ranking = updated_summary.groupby(["variable","type"],as_index=False).agg(
+        new_summaries=[]
+        new_details=[]
+        new_mappings=[]
+        for snap in variable_snapshots:
+            summary_row,detail_rows,mapping_rows=apply_manual_snapshot_segmentation(
+                data,variable,overrides[variable],target_col,snapshot_col,snap,
+                default_value,missing_target,
+                numeric_cutoffs=numeric_cutoffs,category_mapping=category_editor
+            )
+            new_summaries.append(summary_row)
+            new_details.extend(detail_rows)
+            new_mappings.extend(mapping_rows)
+        updated_summary=summary[summary["variable"]!=variable].copy()
+        updated_detail=detail[detail["variable"]!=variable].copy()
+        updated_mapping=mapping[mapping["variable"]!=variable].copy() if not mapping.empty else mapping.copy()
+        updated_summary=pd.concat([updated_summary,pd.DataFrame(new_summaries)],ignore_index=True)
+        updated_detail=pd.concat([updated_detail,pd.DataFrame(new_details)],ignore_index=True)
+        if new_mappings:
+            updated_mapping=pd.concat([updated_mapping,pd.DataFrame(new_mappings)],ignore_index=True)
+        updated_ranking=updated_summary.groupby(["variable","type"],as_index=False).agg(
             mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
             snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
         ).sort_values("mean_iv",ascending=False).reset_index(drop=True)
         updated_ranking.insert(0,"rank",range(1,len(updated_ranking)+1))
-        st.session_state["results"] = {
+        st.session_state["results"]={
             "summary":updated_summary,"detail":updated_detail,
             "mapping":updated_mapping,"ranking":updated_ranking,"config":config_key
         }
-        st.success("Manual segment adjustments applied. Segment metrics and IV have been recalculated.")
+        rules=st.session_state.get("manual_segmentation_rules",{})
+        rules[variable]={
+            "missing_target":missing_target,
+            "numeric_cutoffs":numeric_cutoffs,
+            "category_mapping":category_editor.to_dict("records") if category_editor is not None else None
+        }
+        st.session_state["manual_segmentation_rules"]=rules
+        st.session_state[f"manual_rule_applied_{variable}"]=True
+        st.success(f"Manual segment definition applied consistently to {len(variable_snapshots)} selected snapshots.")
         st.rerun()
     except Exception as exc:
         st.error(f"Could not apply manual adjustments: {exc}")
+
+section("Manual segmentation monitoring", "After applying the manual rule, review IV, segment ODR and account share across snapshots.")
+manual_summary=summary[summary["variable"]==variable].copy()
+manual_detail=detail[detail["variable"]==variable].copy()
+manual_summary=manual_summary.sort_values("snapshot",key=lambda col:col.astype(str))
+manual_detail=manual_detail.copy()
+manual_detail["snapshot_label"]=manual_detail["snapshot"].astype(str)
+manual_summary["snapshot_label"]=manual_summary["snapshot"].astype(str)
+
+st.markdown("**1. Information Value trend across snapshots**")
+iv_trend=px.line(
+    manual_summary,x="snapshot_label",y="iv",markers=True,
+    labels={"snapshot_label":"Snapshot","iv":"Information Value"},
+    title=f"Information Value trend · {variable}"
+)
+styled_plot(iv_trend,350)
+
+st.markdown("**2. ODR by snapshot and segment**")
+manual_detail["odr_pct"]=manual_detail["odr"]*100
+odr_trend=px.line(
+    manual_detail,x="snapshot_label",y="odr_pct",color="segment",markers=True,
+    labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"},
+    title=f"Segment ODR across snapshots · {variable}"
+)
+styled_plot(odr_trend,420)
+
+st.markdown("**3. Account share by segment across snapshots**")
+share_data=manual_detail.copy()
+share_totals=share_data.groupby("snapshot",as_index=False)["count"].sum().rename(columns={"count":"snapshot_total"})
+share_data=share_data.merge(share_totals,on="snapshot",how="left")
+share_data["account_share"]=np.where(share_data["snapshot_total"]>0,share_data["count"]/share_data["snapshot_total"],0)
+share_data["account_share_pct"]=share_data["account_share"]*100
+share_data["snapshot_label"]=share_data["snapshot"].astype(str)
+share_fig=px.area(
+    share_data,x="snapshot_label",y="account_share",color="segment",
+    groupnorm="fraction",
+    labels={"snapshot_label":"Snapshot","account_share":"Account share","segment":"Segment"},
+    title=f"Segment account share over time · {variable}"
+)
+share_fig.update_yaxes(range=[0,1],tickformat=".0%")
+styled_plot(share_fig,420)
+st.caption("Each snapshot sums to 100%. Segment shares are calculated from the account count in each segment divided by the total account count in that snapshot.")
+
 section("ODR monitoring", "Monitor segment-level default rates across snapshots.")
 variable=analysis_variable
 d=detail[detail["variable"]==variable].copy()
