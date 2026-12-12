@@ -696,422 +696,421 @@ b.metric("Snapshots in view",filtered_summary["snapshot"].nunique())
 c.metric("Highest average IV",f"{filtered_ranking['mean_iv'].max():.3f}" if not filtered_ranking.empty else "—")
 d.metric("Leading variable",str(filtered_ranking.sort_values("mean_iv",ascending=False).iloc[0]["variable"]) if not filtered_ranking.empty else "—")
 
-tabs=st.tabs(["🏆 IV leaderboard","✂️ Segment explorer","📈 ODR monitoring","🧪 Statistical validation","⚠️ Crossover alerts","📥 Export"])
-with tabs[0]:
-    section("Variable leaderboard","Ranked by mean IV across successfully processed snapshots.")
-    rank_metric=st.radio("Rank variables by",["Average IV","Minimum IV","Maximum IV"],horizontal=True)
-    rank_col={"Average IV":"mean_iv","Minimum IV":"min_iv","Maximum IV":"max_iv"}[rank_metric]
-    rank_view=filtered_ranking.sort_values(rank_col,ascending=True)
-    fig=px.bar(rank_view,x=rank_col,y="variable",color="type",orientation="h",
-               color_discrete_map={"continuous":"#2b65d9","categorical":"#17a5a0"},
-               labels={rank_col:rank_metric,"variable":""},title=f"{rank_metric} by variable")
-    styled_plot(fig,max(350,60*len(rank_view)+100))
-    st.dataframe(filtered_ranking.sort_values(rank_col,ascending=False),hide_index=True,use_container_width=True)
-    iv_view=filtered_summary[filtered_summary["variable"]==analysis_variable].copy()
-    iv_view=iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
-    fig2=px.line(iv_view,x="snapshot_label",y="iv",markers=True,
-                 labels={"snapshot_label":"Snapshot","iv":"Information value"},
-                 title=f"Information value across snapshots · {analysis_variable}")
-    fig2.update_traces(name=analysis_variable,showlegend=False)
-    styled_plot(fig2)
+section("IV leaderboard and selected-variable analysis", "Review IV ranking, snapshot IV, segment totals, risk ranking and segment performance.")
+section("Variable leaderboard","Ranked by mean IV across successfully processed snapshots.")
+rank_metric=st.radio("Rank variables by",["Average IV","Minimum IV","Maximum IV"],horizontal=True)
+rank_col={"Average IV":"mean_iv","Minimum IV":"min_iv","Maximum IV":"max_iv"}[rank_metric]
+rank_view=filtered_ranking.sort_values(rank_col,ascending=True)
+fig=px.bar(rank_view,x=rank_col,y="variable",color="type",orientation="h",
+           color_discrete_map={"continuous":"#2b65d9","categorical":"#17a5a0"},
+           labels={rank_col:rank_metric,"variable":""},title=f"{rank_metric} by variable")
+styled_plot(fig,max(350,60*len(rank_view)+100))
+st.dataframe(filtered_ranking.sort_values(rank_col,ascending=False),hide_index=True,use_container_width=True)
+iv_view=filtered_summary[filtered_summary["variable"]==analysis_variable].copy()
+iv_view=iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
+fig2=px.line(iv_view,x="snapshot_label",y="iv",markers=True,
+             labels={"snapshot_label":"Snapshot","iv":"Information value"},
+             title=f"Information value across snapshots · {analysis_variable}")
+fig2.update_traces(name=analysis_variable,showlegend=False)
+styled_plot(fig2)
+st.dataframe(
+    iv_view[["snapshot","iv","population","segments"]].sort_values("snapshot"),
+    hide_index=True,use_container_width=True
+)
+
+st.divider()
+section("Selected-variable segment performance", "Summarise segment volumes and defaults across the snapshots in view, assess observed risk ordering, and follow each segment's ODR over time.")
+segment_variable = analysis_variable
+st.markdown(f"**Selected variable: `{segment_variable}`**")
+segment_data = filtered_detail[filtered_detail["variable"] == segment_variable].copy()
+if segment_data.empty:
+    st.info("No segment-level results are available for this variable in the selected snapshots.")
+else:
+    # Totals are account-snapshot observations, not distinct customer counts.
+    totals = (segment_data.groupby("segment", dropna=False)
+              .agg(total_count=("count", "sum"), total_defaults=("defaults", "sum"))
+              .reset_index())
+    totals["overall_odr"] = np.where(totals["total_count"] > 0,
+                                     totals["total_defaults"] / totals["total_count"], np.nan)
+    denom = totals["total_count"].sum()
+    totals["share_of_observations"] = totals["total_count"] / denom if denom else np.nan
+    totals = totals.sort_values("overall_odr", ascending=False)
+    totals.insert(0, "overall_risk_rank", range(1, len(totals) + 1))
+    st.markdown("**1. Segment totals across selected snapshots**")
+    st.caption("Counts are summed across monthly snapshots. The same account can appear once in each snapshot; these are account-snapshot observations, not distinct accounts.")
     st.dataframe(
-        iv_view[["snapshot","iv","population","segments"]].sort_values("snapshot"),
+        totals[["overall_risk_rank","segment","total_count","total_defaults","overall_odr","share_of_observations"]]
+        .style.format({"overall_odr":"{:.2%}","share_of_observations":"{:.2%}"}),
         hide_index=True,use_container_width=True
     )
 
-    st.divider()
-    section("Selected-variable segment performance", "Summarise segment volumes and defaults across the snapshots in view, assess observed risk ordering, and follow each segment's ODR over time.")
-    segment_variable = analysis_variable
-    st.markdown(f"**Selected variable: `{segment_variable}`**")
-    segment_data = filtered_detail[filtered_detail["variable"] == segment_variable].copy()
-    if segment_data.empty:
-        st.info("No segment-level results are available for this variable in the selected snapshots.")
+    st.markdown("**2. Risk ranking assessment**")
+    ranked = segment_data.copy()
+    ranked["risk_rank"] = ranked.groupby("snapshot")["odr"].rank(method="min", ascending=False)
+    ranked["snapshot_label"] = ranked["snapshot"].astype(str)
+    rank_pivot = ranked.pivot_table(index="segment", columns="snapshot_label", values="risk_rank", aggfunc="first")
+    st.caption("Rank 1 is the highest-ODR (riskiest) segment within that snapshot.")
+    st.dataframe(rank_pivot, use_container_width=True)
+    if rank_pivot.shape[1] >= 2:
+        rank_corrs = []
+        cols = list(rank_pivot.columns)
+        for prev, curr in zip(cols[:-1], cols[1:]):
+            pair = rank_pivot[[prev,curr]].dropna()
+            if len(pair) >= 2 and pair[prev].nunique() > 1 and pair[curr].nunique() > 1:
+                corr = pair[prev].corr(pair[curr], method="spearman")
+                rank_corrs.append({"from_snapshot":prev,"to_snapshot":curr,
+                                   "spearman_rank_correlation":corr,"segments_compared":len(pair)})
+        if rank_corrs:
+            rc = pd.DataFrame(rank_corrs)
+            avg_corr = rc["spearman_rank_correlation"].mean()
+            st.metric("Average adjacent-snapshot rank correlation", f"{avg_corr:.3f}")
+            st.dataframe(rc, hide_index=True, use_container_width=True)
+        else:
+            st.info("Not enough common segments with differing ranks to calculate adjacent-snapshot rank correlation.")
     else:
-        # Totals are account-snapshot observations, not distinct customer counts.
-        totals = (segment_data.groupby("segment", dropna=False)
-                  .agg(total_count=("count", "sum"), total_defaults=("defaults", "sum"))
-                  .reset_index())
-        totals["overall_odr"] = np.where(totals["total_count"] > 0,
-                                         totals["total_defaults"] / totals["total_count"], np.nan)
-        denom = totals["total_count"].sum()
-        totals["share_of_observations"] = totals["total_count"] / denom if denom else np.nan
-        totals = totals.sort_values("overall_odr", ascending=False)
-        totals.insert(0, "overall_risk_rank", range(1, len(totals) + 1))
-        st.markdown("**1. Segment totals across selected snapshots**")
-        st.caption("Counts are summed across monthly snapshots. The same account can appear once in each snapshot; these are account-snapshot observations, not distinct accounts.")
-        st.dataframe(
-            totals[["overall_risk_rank","segment","total_count","total_defaults","overall_odr","share_of_observations"]]
-            .style.format({"overall_odr":"{:.2%}","share_of_observations":"{:.2%}"}),
-            hide_index=True,use_container_width=True
-        )
+        st.info("At least two snapshots are needed to assess ranking consistency.")
+    st.caption("This is a descriptive ranking check. Because segments are re-estimated independently by snapshot, segment labels may not represent fixed cohorts or stable cut-offs.")
 
-        st.markdown("**2. Risk ranking assessment**")
-        ranked = segment_data.copy()
-        ranked["risk_rank"] = ranked.groupby("snapshot")["odr"].rank(method="min", ascending=False)
-        ranked["snapshot_label"] = ranked["snapshot"].astype(str)
-        rank_pivot = ranked.pivot_table(index="segment", columns="snapshot_label", values="risk_rank", aggfunc="first")
-        st.caption("Rank 1 is the highest-ODR (riskiest) segment within that snapshot.")
-        st.dataframe(rank_pivot, use_container_width=True)
-        if rank_pivot.shape[1] >= 2:
-            rank_corrs = []
-            cols = list(rank_pivot.columns)
-            for prev, curr in zip(cols[:-1], cols[1:]):
-                pair = rank_pivot[[prev,curr]].dropna()
-                if len(pair) >= 2 and pair[prev].nunique() > 1 and pair[curr].nunique() > 1:
-                    corr = pair[prev].corr(pair[curr], method="spearman")
-                    rank_corrs.append({"from_snapshot":prev,"to_snapshot":curr,
-                                       "spearman_rank_correlation":corr,"segments_compared":len(pair)})
-            if rank_corrs:
-                rc = pd.DataFrame(rank_corrs)
-                avg_corr = rc["spearman_rank_correlation"].mean()
-                st.metric("Average adjacent-snapshot rank correlation", f"{avg_corr:.3f}")
-                st.dataframe(rc, hide_index=True, use_container_width=True)
-            else:
-                st.info("Not enough common segments with differing ranks to calculate adjacent-snapshot rank correlation.")
-        else:
-            st.info("At least two snapshots are needed to assess ranking consistency.")
-        st.caption("This is a descriptive ranking check. Because segments are re-estimated independently by snapshot, segment labels may not represent fixed cohorts or stable cut-offs.")
-
-        st.markdown("**3. Snapshot-wise ODR for each segment**")
-        odr_plot = segment_data.copy()
-        odr_plot["snapshot_label"] = odr_plot["snapshot"].astype(str)
-        odr_plot["odr_pct"] = odr_plot["odr"] * 100
-        odr_fig = px.line(
-            odr_plot, x="snapshot_label", y="odr_pct", color="segment", markers=True,
-            labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"},
-            title=f"ODR by snapshot and segment · {segment_variable}"
-        )
-        styled_plot(odr_fig, 460)
-        st.dataframe(
-            odr_plot[["snapshot","segment","count","defaults","odr"]]
-            .sort_values(["segment","snapshot"]).style.format({"odr":"{:.2%}"}),
-            hide_index=True,use_container_width=True
-        )
-with tabs[1]:
-    variable=st.selectbox("Explore variable",ranking["variable"].tolist(),key="explore")
-    sub=summary[summary["variable"]==variable]
-    snapshots=sorted(sub["snapshot"].unique(),key=str)
-    selected=st.selectbox("Snapshot",snapshots,format_func=str,key="explore_snapshot")
-    one=sub[sub["snapshot"]==selected].iloc[0]
-    c1,c2,c3=st.columns(3)
-    c1.metric("Snapshot IV",f"{one['iv']:.4f}")
-    c2.metric("Portfolio observations",f"{int(one['population']):,}")
-    c3.metric("Segments found",int(one["segments"]))
-    seg=detail[(detail["variable"]==variable)&(detail["snapshot"]==selected)].copy()
-    seg["odr_pct"]=seg["odr"]*100
-    metric_choice=st.radio("Segment chart metric",["ODR","Account count","Population share"],horizontal=True,key="explorer_metric")
-    metric_map={"ODR":("odr_pct","ODR (%)"),"Account count":("count","Accounts"),"Population share":("population_share","Population share")}
-    y_col,y_label=metric_map[metric_choice]
-    if metric_choice=="ODR":
-        seg["odr_pct"]=seg["odr"]*100
-    fig=px.bar(seg,x="segment",y=y_col,text_auto=".2f" if metric_choice!="Account count" else True,color="segment",
-               title=f"{metric_choice} by segment",labels={y_col:y_label,"segment":"Segment"})
-    fig.update_layout(showlegend=False)
-    if metric_choice=="Population share":
-        fig.update_yaxes(tickformat=".0%")
-    styled_plot(fig,340)
-    display_cols=["segment","count","defaults","odr","population_share","iv_contribution"]
-    if not show_population:
-        display_cols.remove("population_share")
-    st.dataframe(seg[display_cols],hide_index=True,use_container_width=True)
-    st.markdown("**Decision boundaries / category mapping**")
-    if not mapping.empty:
-        mp=mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)]
-        if not mp.empty: st.dataframe(mp,hide_index=True,use_container_width=True)
-        else: st.info("No split mapping for this snapshot.")
-    else: st.info("No cut-off mapping was generated.")
-
-    if overrides.get(variable, "continuous") == "continuous":
-        st.markdown("**Segment-level numeric intervals**")
-        raw_values = pd.to_numeric(data.loc[data[snapshot_col] == selected, variable], errors="coerce")
-        raw_values = raw_values.dropna()
-        cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
-        cut_values = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist()) if not cut_rows.empty else []
-        if len(raw_values):
-            edges = [-np.inf] + cut_values + [np.inf]
-            labels = [f"S{i}" for i in range(1,len(edges))]
-            assigned = pd.cut(raw_values, bins=edges, labels=labels, include_lowest=True)
-            interval_rows = []
-            for i, label in enumerate(labels):
-                vals_in_bin = raw_values[assigned.astype(str)==label]
-                if len(vals_in_bin):
-                    interval_rows.append({
-                        "segment":label,
-                        "lower_cut": "-∞" if i==0 else cut_values[i-1],
-                        "upper_cut": "∞" if i==len(labels)-1 else cut_values[i],
-                        "observed_min":float(vals_in_bin.min()),
-                        "observed_max":float(vals_in_bin.max()),
-                        "count":int(len(vals_in_bin))
-                    })
-            if interval_rows:
-                st.dataframe(pd.DataFrame(interval_rows),hide_index=True,use_container_width=True)
-        else:
-            st.info("No non-missing numeric values are available for this snapshot.")
-
-    st.divider()
-    section("Manual segment adjustments", "Adjust the selected variable for this snapshot. Changes recalculate segment counts, defaults, ODR and IV for this snapshot.")
-    st.warning("Manual changes apply to the selected variable and snapshot only. Other variables and snapshots remain unchanged.")
-    current_seg = seg["segment"].astype(str).tolist()
-    missing_choices = ["Keep separate"] + [x for x in current_seg if x != "Missing"]
-    missing_target = st.selectbox(
-        "Missing-value treatment",
-        options=missing_choices,
-        index=0 if "Missing" in current_seg else 0,
-        help="Choose whether missing observations remain in a separate Missing segment or are merged into an existing segment.",
-        key=f"missing_merge_{variable}_{str(selected)}"
+    st.markdown("**3. Snapshot-wise ODR for each segment**")
+    odr_plot = segment_data.copy()
+    odr_plot["snapshot_label"] = odr_plot["snapshot"].astype(str)
+    odr_plot["odr_pct"] = odr_plot["odr"] * 100
+    odr_fig = px.line(
+        odr_plot, x="snapshot_label", y="odr_pct", color="segment", markers=True,
+        labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"},
+        title=f"ODR by snapshot and segment · {segment_variable}"
     )
+    styled_plot(odr_fig, 460)
+    st.dataframe(
+        odr_plot[["snapshot","segment","count","defaults","odr"]]
+        .sort_values(["segment","snapshot"]).style.format({"odr":"{:.2%}"}),
+        hide_index=True,use_container_width=True
+    )
+section("Segment explorer and manual adjustments", "Inspect cut-offs and category mappings, then manually adjust missing-value treatment or segment definitions.")
+variable=analysis_variable
+sub=summary[summary["variable"]==variable]
+snapshots=sorted(sub["snapshot"].unique(),key=str)
+selected=st.selectbox("Snapshot",snapshots,format_func=str,key="explore_snapshot")
+one=sub[sub["snapshot"]==selected].iloc[0]
+c1,c2,c3=st.columns(3)
+c1.metric("Snapshot IV",f"{one['iv']:.4f}")
+c2.metric("Portfolio observations",f"{int(one['population']):,}")
+c3.metric("Segments found",int(one["segments"]))
+seg=detail[(detail["variable"]==variable)&(detail["snapshot"]==selected)].copy()
+seg["odr_pct"]=seg["odr"]*100
+metric_choice=st.radio("Segment chart metric",["ODR","Account count","Population share"],horizontal=True,key="explorer_metric")
+metric_map={"ODR":("odr_pct","ODR (%)"),"Account count":("count","Accounts"),"Population share":("population_share","Population share")}
+y_col,y_label=metric_map[metric_choice]
+if metric_choice=="ODR":
+    seg["odr_pct"]=seg["odr"]*100
+fig=px.bar(seg,x="segment",y=y_col,text_auto=".2f" if metric_choice!="Account count" else True,color="segment",
+           title=f"{metric_choice} by segment",labels={y_col:y_label,"segment":"Segment"})
+fig.update_layout(showlegend=False)
+if metric_choice=="Population share":
+    fig.update_yaxes(tickformat=".0%")
+styled_plot(fig,340)
+display_cols=["segment","count","defaults","odr","population_share","iv_contribution"]
+if not show_population:
+    display_cols.remove("population_share")
+st.dataframe(seg[display_cols],hide_index=True,use_container_width=True)
+st.markdown("**Decision boundaries / category mapping**")
+if not mapping.empty:
+    mp=mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)]
+    if not mp.empty: st.dataframe(mp,hide_index=True,use_container_width=True)
+    else: st.info("No split mapping for this snapshot.")
+else: st.info("No cut-off mapping was generated.")
 
-    numeric_cutoffs = None
-    category_editor = None
-    if overrides.get(variable, "continuous") == "continuous":
-        st.markdown("**Manually adjust numeric segment cut-offs**")
-        current_cuts = []
-        if not mapping.empty:
-            cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["cutoff"].notna()]
-            current_cuts = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist())
-        cuts_text = st.text_input(
-            "Cut-offs (comma-separated, ascending)",
-            value=", ".join(f"{x:.8g}" for x in current_cuts),
-            help="Enter boundaries between S1, S2, etc. Example: 0.25, 0.60 creates three intervals.",
-            key=f"manual_cuts_{variable}_{str(selected)}"
-        )
-        try:
-            numeric_cutoffs = [] if not cuts_text.strip() else [float(x.strip()) for x in cuts_text.split(",")]
-            if numeric_cutoffs != sorted(numeric_cutoffs) or len(numeric_cutoffs) != len(set(numeric_cutoffs)):
-                st.error("Cut-offs must be unique and in ascending order.")
-                numeric_cutoffs = None
-        except ValueError:
-            st.error("Enter numeric cut-offs separated by commas.")
+if overrides.get(variable, "continuous") == "continuous":
+    st.markdown("**Segment-level numeric intervals**")
+    raw_values = pd.to_numeric(data.loc[data[snapshot_col] == selected, variable], errors="coerce")
+    raw_values = raw_values.dropna()
+    cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
+    cut_values = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist()) if not cut_rows.empty else []
+    if len(raw_values):
+        edges = [-np.inf] + cut_values + [np.inf]
+        labels = [f"S{i}" for i in range(1,len(edges))]
+        assigned = pd.cut(raw_values, bins=edges, labels=labels, include_lowest=True)
+        interval_rows = []
+        for i, label in enumerate(labels):
+            vals_in_bin = raw_values[assigned.astype(str)==label]
+            if len(vals_in_bin):
+                interval_rows.append({
+                    "segment":label,
+                    "lower_cut": "-∞" if i==0 else cut_values[i-1],
+                    "upper_cut": "∞" if i==len(labels)-1 else cut_values[i],
+                    "observed_min":float(vals_in_bin.min()),
+                    "observed_max":float(vals_in_bin.max()),
+                    "count":int(len(vals_in_bin))
+                })
+        if interval_rows:
+            st.dataframe(pd.DataFrame(interval_rows),hide_index=True,use_container_width=True)
+    else:
+        st.info("No non-missing numeric values are available for this snapshot.")
+
+st.divider()
+section("Manual segment adjustments", "Adjust the selected variable for this snapshot. Changes recalculate segment counts, defaults, ODR and IV for this snapshot.")
+st.warning("Manual changes apply to the selected variable and snapshot only. Other variables and snapshots remain unchanged.")
+current_seg = seg["segment"].astype(str).tolist()
+missing_choices = ["Keep separate"] + [x for x in current_seg if x != "Missing"]
+missing_target = st.selectbox(
+    "Missing-value treatment",
+    options=missing_choices,
+    index=0 if "Missing" in current_seg else 0,
+    help="Choose whether missing observations remain in a separate Missing segment or are merged into an existing segment.",
+    key=f"missing_merge_{variable}_{str(selected)}"
+)
+
+numeric_cutoffs = None
+category_editor = None
+if overrides.get(variable, "continuous") == "continuous":
+    st.markdown("**Manually adjust numeric segment cut-offs**")
+    current_cuts = []
+    if not mapping.empty:
+        cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["cutoff"].notna()]
+        current_cuts = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist())
+    cuts_text = st.text_input(
+        "Cut-offs (comma-separated, ascending)",
+        value=", ".join(f"{x:.8g}" for x in current_cuts),
+        help="Enter boundaries between S1, S2, etc. Example: 0.25, 0.60 creates three intervals.",
+        key=f"manual_cuts_{variable}_{str(selected)}"
+    )
+    try:
+        numeric_cutoffs = [] if not cuts_text.strip() else [float(x.strip()) for x in cuts_text.split(",")]
+        if numeric_cutoffs != sorted(numeric_cutoffs) or len(numeric_cutoffs) != len(set(numeric_cutoffs)):
+            st.error("Cut-offs must be unique and in ascending order.")
             numeric_cutoffs = None
+    except ValueError:
+        st.error("Enter numeric cut-offs separated by commas.")
+        numeric_cutoffs = None
+else:
+    st.markdown("**Manually assign categories to segments**")
+    if not mapping.empty and "category" in mapping.columns:
+        category_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["category"].notna()&(mapping["category"]!="<Missing values>")].copy()
     else:
-        st.markdown("**Manually assign categories to segments**")
-        if not mapping.empty and "category" in mapping.columns:
-            category_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["category"].notna()&(mapping["category"]!="<Missing values>")].copy()
-        else:
-            category_rows = pd.DataFrame(columns=["category","segment"])
-        if not category_rows.empty:
-            category_editor = st.data_editor(
-                category_rows[["category","segment"]].drop_duplicates().sort_values("category"),
-                hide_index=True,use_container_width=True,
-                column_config={
-                    "category":st.column_config.TextColumn("Category",disabled=True),
-                    "segment":st.column_config.TextColumn("Assigned segment")
-                },
-                key=f"category_adjust_{variable}_{str(selected)}"
-            )
-        else:
-            st.info("No category mapping is available to edit for this snapshot.")
-
-    if st.button("Apply manual segment adjustments",type="primary",key=f"apply_manual_{variable}_{str(selected)}"):
-        try:
-            if overrides.get(variable, "continuous") == "continuous" and numeric_cutoffs is None:
-                raise ValueError("Please correct the cut-off values before applying.")
-            summary_row, detail_rows, mapping_rows = apply_manual_snapshot_segmentation(
-                data, variable, overrides[variable], target_col, snapshot_col, selected,
-                default_value, missing_target,
-                numeric_cutoffs=numeric_cutoffs, category_mapping=category_editor
-            )
-            updated_summary = summary.copy()
-            updated_detail = detail.copy()
-            updated_mapping = mapping.copy()
-            updated_summary = updated_summary[~((updated_summary["variable"]==variable)&(updated_summary["snapshot"]==selected))]
-            updated_detail = updated_detail[~((updated_detail["variable"]==variable)&(updated_detail["snapshot"]==selected))]
-            if not updated_mapping.empty:
-                updated_mapping = updated_mapping[~((updated_mapping["variable"]==variable)&(updated_mapping["snapshot"]==selected))]
-            updated_summary = pd.concat([updated_summary,pd.DataFrame([summary_row])],ignore_index=True)
-            updated_detail = pd.concat([updated_detail,pd.DataFrame(detail_rows)],ignore_index=True)
-            updated_mapping = pd.concat([updated_mapping,pd.DataFrame(mapping_rows)],ignore_index=True)
-            updated_ranking = updated_summary.groupby(["variable","type"],as_index=False).agg(
-                mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
-                snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
-            ).sort_values("mean_iv",ascending=False).reset_index(drop=True)
-            updated_ranking.insert(0,"rank",range(1,len(updated_ranking)+1))
-            st.session_state["results"] = {
-                "summary":updated_summary,"detail":updated_detail,
-                "mapping":updated_mapping,"ranking":updated_ranking,"config":config_key
-            }
-            st.success("Manual segment adjustments applied. Segment metrics and IV have been recalculated.")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Could not apply manual adjustments: {exc}")
-with tabs[2]:
-    variable=st.selectbox("Monitor variable",ranking["variable"].tolist(),key="monitor")
-    d=detail[detail["variable"]==variable].copy()
-    d["snapshot_label"]=d["snapshot"].astype(str)
-    d["odr_pct"]=d["odr"]*100
-    chart_style=st.radio("Monitoring view",["Line chart","Stacked segment table"],horizontal=True,key="odr_view")
-    cross=detect_crossovers(detail,variable)
-    if chart_style=="Line chart":
-        fig=px.line(d,x="snapshot_label",y="odr_pct",color="segment",markers=True,
-                    title=f"Snapshot-wise ODR · {variable}",
-                    labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"})
-        if not cross.empty:
-            for snap in cross["to_snapshot"].astype(str).unique():
-                fig.add_vline(x=snap,line_dash="dot",line_color="#e05d64",opacity=.5)
-        styled_plot(fig,480)
-    else:
-        pivot=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
-        st.dataframe(pivot.style.format("{:.2%}").background_gradient(cmap="RdYlGn_r",axis=None),use_container_width=True)
-    if show_heatmap:
-        st.markdown("**ODR heatmap**")
-        heat=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
-        hfig=px.imshow(heat,aspect="auto",color_continuous_scale="RdYlGn_r",
-                       labels={"x":"Snapshot","y":"Segment","color":"ODR"},
-                       title=f"Segment risk profile · {variable}")
-        hfig.update_traces(hovertemplate="Segment: %{y}<br>Snapshot: %{x}<br>ODR: %{z:.2%}<extra></extra>")
-        styled_plot(hfig,360)
-    if len(cross):
-        st.warning(f"{len(cross)} pairwise ODR ranking reversal(s) detected. Dashed markers indicate affected snapshots.")
-    else:
-        st.success("No pairwise ODR ordering reversals detected.")
-    with st.expander("View snapshot-level monitoring data"):
-        st.dataframe(d.drop(columns=["snapshot_label","odr_pct"]),hide_index=True,use_container_width=True)
-with tabs[3]:
-    section("Statistical validation", "For the variable selected above: test default-rate homogeneity overall and snapshot-wise, then compare each segment's ODR distribution across snapshots using one combined box plot.")
-    test_variable=analysis_variable
-    st.markdown(f"**Selected variable: `{test_variable}`**")
-    test_detail=detail[detail["variable"]==test_variable].copy()
-
-    st.markdown("### 1. Homogeneity test · Pearson chi-square")
-    st.caption("Null hypothesis: the default proportion is equal across all segments. Alternative: at least one segment has a different default proportion.")
-    overall=homogeneity_chi_square(test_detail)
-    if overall is None:
-        st.warning("The overall chi-square test cannot be calculated: at least two populated segments and both default outcomes are required.")
-    else:
-        pval=overall["p_value"]
-        a,b,c,dcol=st.columns(4)
-        a.metric("Chi-square statistic",f"{overall['chi_square']:.3f}")
-        b.metric("Degrees of freedom",overall["degrees_freedom"])
-        c.metric("P-value",f"{pval:.4g}")
-        dcol.metric("Observations",f"{overall['observations']:,}")
-        if pval < 0.05:
-            st.success("Reject homogeneity at the 5% significance level: evidence that default rates differ across segments.")
-        else:
-            st.info("Do not reject homogeneity at the 5% significance level: insufficient evidence of different default rates across segments.")
-        if overall["minimum_expected_count"] < 5:
-            st.warning(f"Chi-square approximation may be unreliable: minimum expected cell count is {overall['minimum_expected_count']:.2f}; {overall['expected_below_5_cells']} of {overall['total_cells']} cells have expected counts below 5.")
-        with st.expander("Overall contingency table (Good / Default)"):
-            st.dataframe(overall["contingency"],hide_index=True,use_container_width=True)
-
-    st.markdown("### Snapshot-wise homogeneity tests")
-    snapshot_results=[]
-    for snap in sorted(test_detail["snapshot"].dropna().unique(),key=str):
-        result=homogeneity_chi_square(test_detail,snapshot_value=snap)
-        if result is not None:
-            snapshot_results.append({
-                "snapshot":snap,"chi_square":result["chi_square"],
-                "degrees_freedom":result["degrees_freedom"],"p_value":result["p_value"],
-                "segments_tested":result["segments_tested"],"observations":result["observations"],
-                "minimum_expected_count":result["minimum_expected_count"],
-                "expected_below_5_cells":result["expected_below_5_cells"]
-            })
-    snap_tests=pd.DataFrame(snapshot_results)
-    if snap_tests.empty:
-        st.info("No snapshot has sufficient data to calculate a chi-square test.")
-    else:
-        snap_tests["result_at_5pct"]=np.where(snap_tests["p_value"]<0.05,"Different default rates","No significant difference")
-        st.dataframe(
-            snap_tests.style.format({"chi_square":"{:.3f}","p_value":"{:.4g}","minimum_expected_count":"{:.2f}"}),
-            hide_index=True,use_container_width=True
+        category_rows = pd.DataFrame(columns=["category","segment"])
+    if not category_rows.empty:
+        category_editor = st.data_editor(
+            category_rows[["category","segment"]].drop_duplicates().sort_values("category"),
+            hide_index=True,use_container_width=True,
+            column_config={
+                "category":st.column_config.TextColumn("Category",disabled=True),
+                "segment":st.column_config.TextColumn("Assigned segment")
+            },
+            key=f"category_adjust_{variable}_{str(selected)}"
         )
-        st.caption("A p-value below 0.05 indicates evidence against equal default rates across segments for that snapshot. Review expected counts before relying on the asymptotic p-value.")
-
-    st.markdown("### 2. Segment heterogeneity · ODR distribution across snapshots")
-    st.caption("Each box represents the distribution of snapshot-level ODRs for one segment. All segments are shown together; individual snapshot observations are overlaid.")
-    box_data=test_detail.copy()
-    box_data["snapshot_label"]=box_data["snapshot"].astype(str)
-    box_data["odr_pct"]=box_data["odr"]*100
-    if box_data.empty:
-        st.info("No segment ODR data is available for this variable.")
     else:
-        # Build one explicit Plotly box trace per segment so the chart always has
-        # exactly K boxes for K segments (rather than relying on automatic grouping).
-        box_fig=go.Figure()
-        segment_order=sorted(box_data["segment"].dropna().unique(),key=str)
-        for segment_name in segment_order:
-            segment_data=box_data[box_data["segment"]==segment_name].sort_values("snapshot")
-            custom=np.column_stack([
-                segment_data["snapshot_label"].astype(str).to_numpy(),
-                segment_data["count"].to_numpy(),
-                segment_data["defaults"].to_numpy()
-            ])
-            box_fig.add_trace(go.Box(
-                name=str(segment_name),
-                y=segment_data["odr_pct"].astype(float).to_numpy(),
-                x=[str(segment_name)]*len(segment_data),
-                boxpoints="all",
-                jitter=0.28,
-                pointpos=0,
-                customdata=custom,
-                hovertemplate=(
-                    "Segment: %{x}<br>ODR: %{y:.2f}%<br>"
-                    "Snapshot: %{customdata[0]}<br>"
-                    "Accounts: %{customdata[1]}<br>"
-                    "Defaults: %{customdata[2]}<extra></extra>"
-                ),
-                quartilemethod="inclusive"
-            ))
-        box_fig.update_layout(
-            title=f"Snapshot ODR distribution by segment · {test_variable}",
-            xaxis_title="Segment",
-            yaxis_title="Snapshot ODR (%)",
-            boxmode="group",
-            showlegend=False
+        st.info("No category mapping is available to edit for this snapshot.")
+
+if st.button("Apply manual segment adjustments",type="primary",key=f"apply_manual_{variable}_{str(selected)}"):
+    try:
+        if overrides.get(variable, "continuous") == "continuous" and numeric_cutoffs is None:
+            raise ValueError("Please correct the cut-off values before applying.")
+        summary_row, detail_rows, mapping_rows = apply_manual_snapshot_segmentation(
+            data, variable, overrides[variable], target_col, snapshot_col, selected,
+            default_value, missing_target,
+            numeric_cutoffs=numeric_cutoffs, category_mapping=category_editor
         )
-        styled_plot(box_fig,480)
-        if box_data["snapshot"].nunique() < 2:
-            st.warning("Only one snapshot is available for this variable. A box plot needs multiple snapshot ODR observations per segment to show a meaningful distribution; with one snapshot, each segment appears as a single point.")
-        else:
-            st.caption(f"Displayed {len(segment_order)} box plot(s), one per segment, using {box_data['snapshot'].nunique()} snapshot ODR observations where available.")
-        st.caption("Each box summarises the distribution of snapshot-level ODRs for that segment. Individual snapshot observations are overlaid. This is a descriptive heterogeneity diagnostic, not a formal hypothesis test.")
-        with st.expander("View the snapshot observations behind the box plot"):
-            st.dataframe(box_data[["snapshot","segment","count","defaults","odr"]].sort_values(["segment","snapshot"]),hide_index=True,use_container_width=True)
+        updated_summary = summary.copy()
+        updated_detail = detail.copy()
+        updated_mapping = mapping.copy()
+        updated_summary = updated_summary[~((updated_summary["variable"]==variable)&(updated_summary["snapshot"]==selected))]
+        updated_detail = updated_detail[~((updated_detail["variable"]==variable)&(updated_detail["snapshot"]==selected))]
+        if not updated_mapping.empty:
+            updated_mapping = updated_mapping[~((updated_mapping["variable"]==variable)&(updated_mapping["snapshot"]==selected))]
+        updated_summary = pd.concat([updated_summary,pd.DataFrame([summary_row])],ignore_index=True)
+        updated_detail = pd.concat([updated_detail,pd.DataFrame(detail_rows)],ignore_index=True)
+        updated_mapping = pd.concat([updated_mapping,pd.DataFrame(mapping_rows)],ignore_index=True)
+        updated_ranking = updated_summary.groupby(["variable","type"],as_index=False).agg(
+            mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
+            snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
+        ).sort_values("mean_iv",ascending=False).reset_index(drop=True)
+        updated_ranking.insert(0,"rank",range(1,len(updated_ranking)+1))
+        st.session_state["results"] = {
+            "summary":updated_summary,"detail":updated_detail,
+            "mapping":updated_mapping,"ranking":updated_ranking,"config":config_key
+        }
+        st.success("Manual segment adjustments applied. Segment metrics and IV have been recalculated.")
+        st.rerun()
+    except Exception as exc:
+        st.error(f"Could not apply manual adjustments: {exc}")
+section("ODR monitoring", "Monitor segment-level default rates across snapshots.")
+variable=analysis_variable
+d=detail[detail["variable"]==variable].copy()
+d["snapshot_label"]=d["snapshot"].astype(str)
+d["odr_pct"]=d["odr"]*100
+chart_style=st.radio("Monitoring view",["Line chart","Stacked segment table"],horizontal=True,key="odr_view")
+cross=detect_crossovers(detail,variable)
+if chart_style=="Line chart":
+    fig=px.line(d,x="snapshot_label",y="odr_pct",color="segment",markers=True,
+                title=f"Snapshot-wise ODR · {variable}",
+                labels={"snapshot_label":"Snapshot","odr_pct":"ODR (%)","segment":"Segment"})
+    if not cross.empty:
+        for snap in cross["to_snapshot"].astype(str).unique():
+            fig.add_vline(x=snap,line_dash="dot",line_color="#e05d64",opacity=.5)
+    styled_plot(fig,480)
+else:
+    pivot=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
+    st.dataframe(pivot.style.format("{:.2%}").background_gradient(cmap="RdYlGn_r",axis=None),use_container_width=True)
+if show_heatmap:
+    st.markdown("**ODR heatmap**")
+    heat=d.pivot_table(index="segment",columns="snapshot_label",values="odr",aggfunc="mean")
+    hfig=px.imshow(heat,aspect="auto",color_continuous_scale="RdYlGn_r",
+                   labels={"x":"Snapshot","y":"Segment","color":"ODR"},
+                   title=f"Segment risk profile · {variable}")
+    hfig.update_traces(hovertemplate="Segment: %{y}<br>Snapshot: %{x}<br>ODR: %{z:.2%}<extra></extra>")
+    styled_plot(hfig,360)
+if len(cross):
+    st.warning(f"{len(cross)} pairwise ODR ranking reversal(s) detected. Dashed markers indicate affected snapshots.")
+else:
+    st.success("No pairwise ODR ordering reversals detected.")
+with st.expander("View snapshot-level monitoring data"):
+    st.dataframe(d.drop(columns=["snapshot_label","odr_pct"]),hide_index=True,use_container_width=True)
+section("Statistical validation", "Review overall and snapshot-wise homogeneity tests and segment ODR distributions.")
+section("Statistical validation", "For the variable selected above: test default-rate homogeneity overall and snapshot-wise, then compare each segment's ODR distribution across snapshots using one combined box plot.")
+test_variable=analysis_variable
+st.markdown(f"**Selected variable: `{test_variable}`**")
+test_detail=detail[detail["variable"]==test_variable].copy()
 
-    st.markdown("### Interpretation and limitations")
-    st.warning("Because the current workflow re-estimates cut-offs independently in every snapshot, S1/S2/etc. are ordinal labels rather than guaranteed identical account groups over time. The pooled chi-square result and box plot are therefore descriptive across snapshot-specific segment definitions. For a strict longitudinal comparison, fit cut-offs on a reference snapshot and apply those fixed cut-offs to all snapshots.")
-
-with tabs[4]:
-    variable=st.selectbox("Review variable",ranking["variable"].tolist(),key="cross")
-    cross=detect_crossovers(detail,variable)
-    c1,c2=st.columns(2)
-    c1.metric("Pairwise reversals",len(cross))
-    c2.metric("Snapshots with alerts",cross["to_snapshot"].nunique() if not cross.empty else 0)
-    if cross.empty:
-        st.success("No crossovers detected between consecutive snapshots.")
+st.markdown("### 1. Homogeneity test · Pearson chi-square")
+st.caption("Null hypothesis: the default proportion is equal across all segments. Alternative: at least one segment has a different default proportion.")
+overall=homogeneity_chi_square(test_detail)
+if overall is None:
+    st.warning("The overall chi-square test cannot be calculated: at least two populated segments and both default outcomes are required.")
+else:
+    pval=overall["p_value"]
+    a,b,c,dcol=st.columns(4)
+    a.metric("Chi-square statistic",f"{overall['chi_square']:.3f}")
+    b.metric("Degrees of freedom",overall["degrees_freedom"])
+    c.metric("P-value",f"{pval:.4g}")
+    dcol.metric("Observations",f"{overall['observations']:,}")
+    if pval < 0.05:
+        st.success("Reject homogeneity at the 5% significance level: evidence that default rates differ across segments.")
     else:
-        st.dataframe(cross,hide_index=True,use_container_width=True)
-    st.caption("A crossover is flagged when the sign of the ODR difference between two segments reverses between consecutive snapshots.")
-with tabs[5]:
-    section("Export analysis package","Download all calculated results as a multi-sheet Excel workbook.")
-    output=io.BytesIO()
-    with pd.ExcelWriter(output,engine="openpyxl") as writer:
-        ranking.to_excel(writer,sheet_name="IV_Ranking",index=False)
-        summary.to_excel(writer,sheet_name="Snapshot_IV",index=False)
-        detail.to_excel(writer,sheet_name="Segment_Detail",index=False)
-        mapping.to_excel(writer,sheet_name="Cutoffs_Category_Map",index=False)
-        cross_all=[]
-        for v in ranking["variable"]:
-            x=detect_crossovers(detail,v)
-            if not x.empty:
-                x.insert(0,"variable",v)
-                cross_all.append(x)
-        if cross_all:
-            pd.concat(cross_all,ignore_index=True).to_excel(writer,sheet_name="Crossovers",index=False)
-        homogeneity_rows=[]
-        for v in ranking["variable"]:
-            vd=detail[detail["variable"]==v]
-            overall_test=homogeneity_chi_square(vd)
-            if overall_test is not None:
-                homogeneity_rows.append({"variable":v,"scope":"Overall pooled","snapshot":"All",**{k:overall_test[k] for k in ["chi_square","p_value","degrees_freedom","segments_tested","observations","minimum_expected_count","expected_below_5_cells"]}})
-            for snap in sorted(vd["snapshot"].dropna().unique(),key=str):
-                snap_test=homogeneity_chi_square(vd,snapshot_value=snap)
-                if snap_test is not None:
-                    homogeneity_rows.append({"variable":v,"scope":"Snapshot-wise","snapshot":snap,**{k:snap_test[k] for k in ["chi_square","p_value","degrees_freedom","segments_tested","observations","minimum_expected_count","expected_below_5_cells"]}})
-        if homogeneity_rows:
-            pd.DataFrame(homogeneity_rows).to_excel(writer,sheet_name="ChiSquare_Tests",index=False)
-    st.download_button("Download Excel report",data=output.getvalue(),file_name="portfolio_segmentation_results.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
-    st.caption("Includes IV ranking, snapshot IV, segment metrics, cut-off mappings and any crossover events.")
+        st.info("Do not reject homogeneity at the 5% significance level: insufficient evidence of different default rates across segments.")
+    if overall["minimum_expected_count"] < 5:
+        st.warning(f"Chi-square approximation may be unreliable: minimum expected cell count is {overall['minimum_expected_count']:.2f}; {overall['expected_below_5_cells']} of {overall['total_cells']} cells have expected counts below 5.")
+    with st.expander("Overall contingency table (Good / Default)"):
+        st.dataframe(overall["contingency"],hide_index=True,use_container_width=True)
+
+st.markdown("### Snapshot-wise homogeneity tests")
+snapshot_results=[]
+for snap in sorted(test_detail["snapshot"].dropna().unique(),key=str):
+    result=homogeneity_chi_square(test_detail,snapshot_value=snap)
+    if result is not None:
+        snapshot_results.append({
+            "snapshot":snap,"chi_square":result["chi_square"],
+            "degrees_freedom":result["degrees_freedom"],"p_value":result["p_value"],
+            "segments_tested":result["segments_tested"],"observations":result["observations"],
+            "minimum_expected_count":result["minimum_expected_count"],
+            "expected_below_5_cells":result["expected_below_5_cells"]
+        })
+snap_tests=pd.DataFrame(snapshot_results)
+if snap_tests.empty:
+    st.info("No snapshot has sufficient data to calculate a chi-square test.")
+else:
+    snap_tests["result_at_5pct"]=np.where(snap_tests["p_value"]<0.05,"Different default rates","No significant difference")
+    st.dataframe(
+        snap_tests.style.format({"chi_square":"{:.3f}","p_value":"{:.4g}","minimum_expected_count":"{:.2f}"}),
+        hide_index=True,use_container_width=True
+    )
+    st.caption("A p-value below 0.05 indicates evidence against equal default rates across segments for that snapshot. Review expected counts before relying on the asymptotic p-value.")
+
+st.markdown("### 2. Segment heterogeneity · ODR distribution across snapshots")
+st.caption("Each box represents the distribution of snapshot-level ODRs for one segment. All segments are shown together; individual snapshot observations are overlaid.")
+box_data=test_detail.copy()
+box_data["snapshot_label"]=box_data["snapshot"].astype(str)
+box_data["odr_pct"]=box_data["odr"]*100
+if box_data.empty:
+    st.info("No segment ODR data is available for this variable.")
+else:
+    # Build one explicit Plotly box trace per segment so the chart always has
+    # exactly K boxes for K segments (rather than relying on automatic grouping).
+    box_fig=go.Figure()
+    segment_order=sorted(box_data["segment"].dropna().unique(),key=str)
+    for segment_name in segment_order:
+        segment_data=box_data[box_data["segment"]==segment_name].sort_values("snapshot")
+        custom=np.column_stack([
+            segment_data["snapshot_label"].astype(str).to_numpy(),
+            segment_data["count"].to_numpy(),
+            segment_data["defaults"].to_numpy()
+        ])
+        box_fig.add_trace(go.Box(
+            name=str(segment_name),
+            y=segment_data["odr_pct"].astype(float).to_numpy(),
+            x=[str(segment_name)]*len(segment_data),
+            boxpoints="all",
+            jitter=0.28,
+            pointpos=0,
+            customdata=custom,
+            hovertemplate=(
+                "Segment: %{x}<br>ODR: %{y:.2f}%<br>"
+                "Snapshot: %{customdata[0]}<br>"
+                "Accounts: %{customdata[1]}<br>"
+                "Defaults: %{customdata[2]}<extra></extra>"
+            ),
+            quartilemethod="inclusive"
+        ))
+    box_fig.update_layout(
+        title=f"Snapshot ODR distribution by segment · {test_variable}",
+        xaxis_title="Segment",
+        yaxis_title="Snapshot ODR (%)",
+        boxmode="group",
+        showlegend=False
+    )
+    styled_plot(box_fig,480)
+    if box_data["snapshot"].nunique() < 2:
+        st.warning("Only one snapshot is available for this variable. A box plot needs multiple snapshot ODR observations per segment to show a meaningful distribution; with one snapshot, each segment appears as a single point.")
+    else:
+        st.caption(f"Displayed {len(segment_order)} box plot(s), one per segment, using {box_data['snapshot'].nunique()} snapshot ODR observations where available.")
+    st.caption("Each box summarises the distribution of snapshot-level ODRs for that segment. Individual snapshot observations are overlaid. This is a descriptive heterogeneity diagnostic, not a formal hypothesis test.")
+    with st.expander("View the snapshot observations behind the box plot"):
+        st.dataframe(box_data[["snapshot","segment","count","defaults","odr"]].sort_values(["segment","snapshot"]),hide_index=True,use_container_width=True)
+
+st.markdown("### Interpretation and limitations")
+st.warning("Because the current workflow re-estimates cut-offs independently in every snapshot, S1/S2/etc. are ordinal labels rather than guaranteed identical account groups over time. The pooled chi-square result and box plot are therefore descriptive across snapshot-specific segment definitions. For a strict longitudinal comparison, fit cut-offs on a reference snapshot and apply those fixed cut-offs to all snapshots.")
+
+section("Crossover alerts", "Review changes in relative segment risk ordering between consecutive snapshots.")
+variable=analysis_variable
+cross=detect_crossovers(detail,variable)
+c1,c2=st.columns(2)
+c1.metric("Pairwise reversals",len(cross))
+c2.metric("Snapshots with alerts",cross["to_snapshot"].nunique() if not cross.empty else 0)
+if cross.empty:
+    st.success("No crossovers detected between consecutive snapshots.")
+else:
+    st.dataframe(cross,hide_index=True,use_container_width=True)
+st.caption("A crossover is flagged when the sign of the ODR difference between two segments reverses between consecutive snapshots.")
+section("Export", "Download the complete analysis workbook.")
+section("Export analysis package","Download all calculated results as a multi-sheet Excel workbook.")
+output=io.BytesIO()
+with pd.ExcelWriter(output,engine="openpyxl") as writer:
+    ranking.to_excel(writer,sheet_name="IV_Ranking",index=False)
+    summary.to_excel(writer,sheet_name="Snapshot_IV",index=False)
+    detail.to_excel(writer,sheet_name="Segment_Detail",index=False)
+    mapping.to_excel(writer,sheet_name="Cutoffs_Category_Map",index=False)
+    cross_all=[]
+    for v in ranking["variable"]:
+        x=detect_crossovers(detail,v)
+        if not x.empty:
+            x.insert(0,"variable",v)
+            cross_all.append(x)
+    if cross_all:
+        pd.concat(cross_all,ignore_index=True).to_excel(writer,sheet_name="Crossovers",index=False)
+    homogeneity_rows=[]
+    for v in ranking["variable"]:
+        vd=detail[detail["variable"]==v]
+        overall_test=homogeneity_chi_square(vd)
+        if overall_test is not None:
+            homogeneity_rows.append({"variable":v,"scope":"Overall pooled","snapshot":"All",**{k:overall_test[k] for k in ["chi_square","p_value","degrees_freedom","segments_tested","observations","minimum_expected_count","expected_below_5_cells"]}})
+        for snap in sorted(vd["snapshot"].dropna().unique(),key=str):
+            snap_test=homogeneity_chi_square(vd,snapshot_value=snap)
+            if snap_test is not None:
+                homogeneity_rows.append({"variable":v,"scope":"Snapshot-wise","snapshot":snap,**{k:snap_test[k] for k in ["chi_square","p_value","degrees_freedom","segments_tested","observations","minimum_expected_count","expected_below_5_cells"]}})
+    if homogeneity_rows:
+        pd.DataFrame(homogeneity_rows).to_excel(writer,sheet_name="ChiSquare_Tests",index=False)
+st.download_button("Download Excel report",data=output.getvalue(),file_name="portfolio_segmentation_results.xlsx",
+                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
+st.caption("Includes IV ranking, snapshot IV, segment metrics, cut-off mappings and any crossover events.")
 
 st.markdown("---")
 st.caption("Methodology: recursive depth-1 CART splitting; independent per-snapshot re-fitting; missing values retained as an extra segment; additive IV smoothing (0.5). Segment labels can represent different cut-offs in different snapshots.")
