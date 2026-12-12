@@ -1259,6 +1259,119 @@ else:
     st.dataframe(cross,hide_index=True,use_container_width=True)
 st.caption("A crossover is flagged when the sign of the ODR difference between two segments reverses between consecutive snapshots.")
 section("Export", "Download the complete analysis workbook.")
+
+# Dedicated selected-variable workbook: includes the active automatic/manual
+# segmentation results and the data behind every selected-variable diagnostic.
+section("Selected variable export", "Download every analysis for the variable selected above as one Excel workbook with separate worksheets.")
+selected_variable=analysis_variable
+selected_summary=downstream_summary[downstream_summary["variable"]==selected_variable].copy()
+selected_detail=downstream_detail[downstream_detail["variable"]==selected_variable].copy()
+selected_mapping=downstream_mapping[downstream_mapping["variable"]==selected_variable].copy() if not downstream_mapping.empty else pd.DataFrame()
+selected_cross=detect_crossovers(downstream_detail,selected_variable)
+
+selected_segment_summary=(
+    selected_detail.groupby("segment",dropna=False)
+    .agg(account_snapshot_count=("count","sum"),defaults=("defaults","sum"))
+    .reset_index()
+)
+if not selected_segment_summary.empty:
+    selected_segment_summary["odr"]=np.where(
+        selected_segment_summary["account_snapshot_count"]>0,
+        selected_segment_summary["defaults"]/selected_segment_summary["account_snapshot_count"],np.nan
+    )
+    selected_segment_summary["account_share"]=(
+        selected_segment_summary["account_snapshot_count"]/
+        selected_segment_summary["account_snapshot_count"].sum()
+        if selected_segment_summary["account_snapshot_count"].sum() else 0
+    )
+
+selected_odr_pivot=selected_detail.pivot_table(
+    index="segment",columns="snapshot",values="odr",aggfunc="mean"
+) if not selected_detail.empty else pd.DataFrame()
+selected_share_export=share_data[[
+    "snapshot","segment","count","snapshot_total","account_share","account_share_pct"
+]].copy() if not share_data.empty else pd.DataFrame()
+
+selected_overall_rows=[]
+selected_contingency=pd.DataFrame()
+if overall is not None:
+    selected_overall_rows.append({
+        "variable":selected_variable,"chi_square":overall["chi_square"],
+        "p_value":overall["p_value"],"degrees_freedom":overall["degrees_freedom"],
+        "segments_tested":overall["segments_tested"],"observations":overall["observations"],
+        "minimum_expected_count":overall["minimum_expected_count"],
+        "expected_below_5_cells":overall["expected_below_5_cells"],
+        "total_cells":overall["total_cells"],
+        "result_at_5pct":"Different default rates" if overall["p_value"]<0.05 else "No significant difference"
+    })
+    selected_contingency=overall["contingency"].copy()
+
+selected_snapshot_tests=snap_tests.copy() if isinstance(snap_tests,pd.DataFrame) else pd.DataFrame()
+if not selected_snapshot_tests.empty and "critical_value_5pct" not in selected_snapshot_tests.columns:
+    selected_snapshot_tests["critical_value_5pct"]=selected_snapshot_tests["degrees_freedom"].apply(
+        lambda df_value: float(chi2.ppf(0.95,df_value))
+    )
+if not selected_snapshot_tests.empty:
+    selected_snapshot_tests["result_at_5pct"]=np.where(
+        selected_snapshot_tests["p_value"]<0.05,"Different default rates","No significant difference"
+    )
+
+# Portfolio-level ODR trend is included as supporting context for the selected
+# variable's segmentation analysis.
+selected_portfolio_source=data[data[snapshot_col].isin(selected_snapshots)][[snapshot_col,target_col]].dropna().copy()
+selected_portfolio_odr=pd.DataFrame()
+if not selected_portfolio_source.empty:
+    selected_portfolio_source["__is_default"]=(selected_portfolio_source[target_col]==default_value).astype(int)
+    selected_portfolio_odr=(
+        selected_portfolio_source.groupby(snapshot_col)
+        .agg(observations=("__is_default","size"),defaults=("__is_default","sum"))
+        .reset_index()
+        .rename(columns={snapshot_col:"snapshot"})
+    )
+    selected_portfolio_odr["portfolio_odr"]=(
+        selected_portfolio_odr["defaults"]/selected_portfolio_odr["observations"]
+    )
+
+selected_overview=pd.DataFrame([{
+    "selected_variable":selected_variable,
+    "variable_type":overrides.get(selected_variable,""),
+    "default_indicator":target_col,
+    "default_value":str(default_value),
+    "snapshot_indicator":snapshot_col,
+    "snapshots_included":len(selected_snapshots),
+    "manual_segmentation_applied":bool(active_manual),
+    "account_snapshot_observations":int(selected_detail["count"].sum()) if not selected_detail.empty else 0,
+    "defaults_across_segment_snapshots":int(selected_detail["defaults"].sum()) if not selected_detail.empty else 0
+}])
+
+selected_output=io.BytesIO()
+with pd.ExcelWriter(selected_output,engine="openpyxl") as writer:
+    selected_overview.to_excel(writer,sheet_name="Analysis_Overview",index=False)
+    selected_summary.to_excel(writer,sheet_name="IV_Trend",index=False)
+    selected_segment_summary.to_excel(writer,sheet_name="Overall_Segments",index=False)
+    selected_detail.to_excel(writer,sheet_name="Segment_by_Snapshot",index=False)
+    selected_mapping.to_excel(writer,sheet_name="Cutoffs_Category_Map",index=False)
+    selected_odr_pivot.to_excel(writer,sheet_name="ODR_by_Snapshot",index=True)
+    selected_share_export.to_excel(writer,sheet_name="Account_Share",index=False)
+    selected_portfolio_odr.to_excel(writer,sheet_name="Portfolio_ODR",index=False)
+    pd.DataFrame(selected_overall_rows).to_excel(writer,sheet_name="ChiSquare_Overall",index=False)
+    selected_contingency.to_excel(writer,sheet_name="Overall_Contingency",index=False)
+    selected_snapshot_tests.to_excel(writer,sheet_name="ChiSquare_Snapshot",index=False)
+    box_data[["snapshot","segment","count","defaults","odr"]].to_excel(
+        writer,sheet_name="Heterogeneity_BoxData",index=False
+    ) if not box_data.empty else pd.DataFrame().to_excel(writer,sheet_name="Heterogeneity_BoxData",index=False)
+    selected_cross.to_excel(writer,sheet_name="Crossover_Alerts",index=False)
+
+st.download_button(
+    "Download selected variable analysis (Excel)",
+    data=selected_output.getvalue(),
+    file_name=f"{selected_variable}_complete_analysis.xlsx".replace("/","_").replace("\\","_"),
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    type="primary",
+    use_container_width=True
+)
+st.caption("Workbook includes the selected variable's IV trend, segment totals, snapshot-level segment metrics, cut-offs/category mapping, ODR table, account-share trend data, portfolio ODR context, overall and snapshot-wise chi-square tests, heterogeneity box-plot data and crossover alerts.")
+
 section("Export analysis package","Download all calculated results as a multi-sheet Excel workbook.")
 output=io.BytesIO()
 with pd.ExcelWriter(output,engine="openpyxl") as writer:
