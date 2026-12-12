@@ -292,6 +292,84 @@ def process_variable(df, variable, kind, target_col, snapshot_col, n_segments, m
             })
     return rows, detail_rows, mapping_rows
 
+
+def apply_manual_snapshot_segmentation(df, variable, kind, target_col, snapshot_col,
+                                       snapshot_value, default_value, missing_target,
+                                       numeric_cutoffs=None, category_mapping=None):
+    """Rebuild one variable/snapshot using user-specified cut-offs/category groups and Missing treatment."""
+    part = df[df[snapshot_col] == snapshot_value].copy()
+    if part.empty:
+        raise ValueError("No records found for the selected snapshot.")
+    part["__bad"] = (part[target_col] == default_value).astype(int)
+    nonmissing = part[part[variable].notna()].copy()
+    mapping_rows = []
+
+    if kind == "continuous":
+        vals = pd.to_numeric(nonmissing[variable], errors="coerce")
+        valid = vals.notna()
+        nonmissing = nonmissing.loc[valid].copy()
+        vals = vals.loc[valid].astype(float)
+        cuts = sorted(float(v) for v in (numeric_cutoffs or []) if pd.notna(v))
+        if len(set(cuts)) != len(cuts):
+            raise ValueError("Manual cut-offs must be unique.")
+        if any(not np.isfinite(v) for v in cuts):
+            raise ValueError("Manual cut-offs must be finite numbers.")
+        if cuts and (min(vals) >= cuts[0] or max(vals) <= cuts[-1]):
+            # This is allowed only if all intervals still have data; checked below.
+            pass
+        edges = [-np.inf] + cuts + [np.inf]
+        labels = [f"S{i}" for i in range(1, len(edges))]
+        nonmissing["__segment"] = pd.cut(vals, bins=edges, labels=labels, include_lowest=True).astype(str)
+        counts = nonmissing.groupby("__segment", observed=False).size()
+        empty_bins = [lab for lab in labels if counts.get(lab, 0) == 0]
+        if empty_bins:
+            raise ValueError(f"These manual intervals contain no observations: {', '.join(empty_bins)}. Adjust the cut-offs.")
+        for i, cut in enumerate(cuts, start=1):
+            mapping_rows.append({"variable":variable,"snapshot":snapshot_value,
+                                 "segment":f"S{i} upper boundary","cutoff":cut})
+    else:
+        if category_mapping is None or category_mapping.empty:
+            raise ValueError("Provide a segment assignment for every non-missing category.")
+        cat_map = dict(zip(category_mapping["category"].astype(str),
+                           category_mapping["segment"].astype(str)))
+        observed_cats = nonmissing[variable].astype(str)
+        missing_cats = sorted(set(observed_cats.unique()) - set(cat_map))
+        if missing_cats:
+            raise ValueError("Missing category assignments: " + ", ".join(missing_cats[:10]))
+        nonmissing["__segment"] = observed_cats.map(cat_map)
+        if nonmissing["__segment"].isna().any():
+            raise ValueError("Every category must be assigned to a segment.")
+        for cat, seg in cat_map.items():
+            mapping_rows.append({"variable":variable,"snapshot":snapshot_value,
+                                 "category":cat,"segment":seg})
+
+    missing = part[part[variable].isna()].copy()
+    if len(missing):
+        missing["__segment"] = "Missing" if missing_target == "Keep separate" else missing_target
+    combined = pd.concat([nonmissing, missing], ignore_index=True)
+    if combined.empty:
+        raise ValueError("No usable observations were found.")
+    iv, iv_table = iv_from_bins(combined, "__segment")
+    total_n = len(combined)
+    total_bad = int(combined["__bad"].sum())
+    summary_row = {"variable":variable,"type":kind,"snapshot":snapshot_value,
+                   "iv":iv,"segments":int(combined["__segment"].nunique()),
+                   "population":total_n,"defaults":total_bad}
+    detail_rows = []
+    for seg, group in combined.groupby("__segment", dropna=False):
+        n_obs = len(group)
+        bad = int(group["__bad"].sum())
+        contrib = iv_table.loc[iv_table["__segment"] == seg, "iv"]
+        detail_rows.append({"variable":variable,"snapshot":snapshot_value,"segment":str(seg),
+                            "count":n_obs,"defaults":bad,"odr":bad/n_obs if n_obs else np.nan,
+                            "population_share":n_obs/total_n if total_n else np.nan,
+                            "iv_contribution":float(contrib.iloc[0]) if len(contrib) else 0.0})
+    if len(missing):
+        mapping_rows.append({"variable":variable,"snapshot":snapshot_value,
+                             "category":"<Missing values>",
+                             "segment":"Missing" if missing_target=="Keep separate" else missing_target})
+    return summary_row, detail_rows, mapping_rows
+
 def detect_crossovers(detail, variable):
     """All-pairs ODR ordering reversals between consecutive snapshots."""
     d = detail[detail["variable"] == variable].copy()
@@ -742,6 +820,120 @@ with tabs[1]:
         if not mp.empty: st.dataframe(mp,hide_index=True,use_container_width=True)
         else: st.info("No split mapping for this snapshot.")
     else: st.info("No cut-off mapping was generated.")
+
+    if overrides.get(variable, "continuous") == "continuous":
+        st.markdown("**Segment-level numeric intervals**")
+        raw_values = pd.to_numeric(data.loc[data[snapshot_col] == selected, variable], errors="coerce")
+        raw_values = raw_values.dropna()
+        cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
+        cut_values = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist()) if not cut_rows.empty else []
+        if len(raw_values):
+            edges = [-np.inf] + cut_values + [np.inf]
+            labels = [f"S{i}" for i in range(1,len(edges))]
+            assigned = pd.cut(raw_values, bins=edges, labels=labels, include_lowest=True)
+            interval_rows = []
+            for i, label in enumerate(labels):
+                vals_in_bin = raw_values[assigned.astype(str)==label]
+                if len(vals_in_bin):
+                    interval_rows.append({
+                        "segment":label,
+                        "lower_cut": "-∞" if i==0 else cut_values[i-1],
+                        "upper_cut": "∞" if i==len(labels)-1 else cut_values[i],
+                        "observed_min":float(vals_in_bin.min()),
+                        "observed_max":float(vals_in_bin.max()),
+                        "count":int(len(vals_in_bin))
+                    })
+            if interval_rows:
+                st.dataframe(pd.DataFrame(interval_rows),hide_index=True,use_container_width=True)
+        else:
+            st.info("No non-missing numeric values are available for this snapshot.")
+
+    st.divider()
+    section("Manual segment adjustments", "Adjust the selected variable for this snapshot. Changes recalculate segment counts, defaults, ODR and IV for this snapshot.")
+    st.warning("Manual changes apply to the selected variable and snapshot only. Other variables and snapshots remain unchanged.")
+    current_seg = seg["segment"].astype(str).tolist()
+    missing_choices = ["Keep separate"] + [x for x in current_seg if x != "Missing"]
+    missing_target = st.selectbox(
+        "Missing-value treatment",
+        options=missing_choices,
+        index=0 if "Missing" in current_seg else 0,
+        help="Choose whether missing observations remain in a separate Missing segment or are merged into an existing segment.",
+        key=f"missing_merge_{variable}_{str(selected)}"
+    )
+
+    numeric_cutoffs = None
+    category_editor = None
+    if overrides.get(variable, "continuous") == "continuous":
+        st.markdown("**Manually adjust numeric segment cut-offs**")
+        current_cuts = []
+        if not mapping.empty:
+            cut_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["cutoff"].notna()]
+            current_cuts = sorted(pd.to_numeric(cut_rows["cutoff"],errors="coerce").dropna().tolist())
+        cuts_text = st.text_input(
+            "Cut-offs (comma-separated, ascending)",
+            value=", ".join(f"{x:.8g}" for x in current_cuts),
+            help="Enter boundaries between S1, S2, etc. Example: 0.25, 0.60 creates three intervals.",
+            key=f"manual_cuts_{variable}_{str(selected)}"
+        )
+        try:
+            numeric_cutoffs = [] if not cuts_text.strip() else [float(x.strip()) for x in cuts_text.split(",")]
+            if numeric_cutoffs != sorted(numeric_cutoffs) or len(numeric_cutoffs) != len(set(numeric_cutoffs)):
+                st.error("Cut-offs must be unique and in ascending order.")
+                numeric_cutoffs = None
+        except ValueError:
+            st.error("Enter numeric cut-offs separated by commas.")
+            numeric_cutoffs = None
+    else:
+        st.markdown("**Manually assign categories to segments**")
+        if not mapping.empty and "category" in mapping.columns:
+            category_rows = mapping[(mapping["variable"]==variable)&(mapping["snapshot"]==selected)&mapping["category"].notna()&(mapping["category"]!="<Missing values>")].copy()
+        else:
+            category_rows = pd.DataFrame(columns=["category","segment"])
+        if not category_rows.empty:
+            category_editor = st.data_editor(
+                category_rows[["category","segment"]].drop_duplicates().sort_values("category"),
+                hide_index=True,use_container_width=True,
+                column_config={
+                    "category":st.column_config.TextColumn("Category",disabled=True),
+                    "segment":st.column_config.TextColumn("Assigned segment")
+                },
+                key=f"category_adjust_{variable}_{str(selected)}"
+            )
+        else:
+            st.info("No category mapping is available to edit for this snapshot.")
+
+    if st.button("Apply manual segment adjustments",type="primary",key=f"apply_manual_{variable}_{str(selected)}"):
+        try:
+            if overrides.get(variable, "continuous") == "continuous" and numeric_cutoffs is None:
+                raise ValueError("Please correct the cut-off values before applying.")
+            summary_row, detail_rows, mapping_rows = apply_manual_snapshot_segmentation(
+                data, variable, overrides[variable], target_col, snapshot_col, selected,
+                default_value, missing_target,
+                numeric_cutoffs=numeric_cutoffs, category_mapping=category_editor
+            )
+            updated_summary = summary.copy()
+            updated_detail = detail.copy()
+            updated_mapping = mapping.copy()
+            updated_summary = updated_summary[~((updated_summary["variable"]==variable)&(updated_summary["snapshot"]==selected))]
+            updated_detail = updated_detail[~((updated_detail["variable"]==variable)&(updated_detail["snapshot"]==selected))]
+            if not updated_mapping.empty:
+                updated_mapping = updated_mapping[~((updated_mapping["variable"]==variable)&(updated_mapping["snapshot"]==selected))]
+            updated_summary = pd.concat([updated_summary,pd.DataFrame([summary_row])],ignore_index=True)
+            updated_detail = pd.concat([updated_detail,pd.DataFrame(detail_rows)],ignore_index=True)
+            updated_mapping = pd.concat([updated_mapping,pd.DataFrame(mapping_rows)],ignore_index=True)
+            updated_ranking = updated_summary.groupby(["variable","type"],as_index=False).agg(
+                mean_iv=("iv","mean"),min_iv=("iv","min"),max_iv=("iv","max"),
+                snapshots_processed=("snapshot","nunique"),average_segments=("segments","mean")
+            ).sort_values("mean_iv",ascending=False).reset_index(drop=True)
+            updated_ranking.insert(0,"rank",range(1,len(updated_ranking)+1))
+            st.session_state["results"] = {
+                "summary":updated_summary,"detail":updated_detail,
+                "mapping":updated_mapping,"ranking":updated_ranking,"config":config_key
+            }
+            st.success("Manual segment adjustments applied. Segment metrics and IV have been recalculated.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not apply manual adjustments: {exc}")
 with tabs[2]:
     variable=st.selectbox("Monitor variable",ranking["variable"].tolist(),key="monitor")
     d=detail[detail["variable"]==variable].copy()
