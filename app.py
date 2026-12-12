@@ -217,6 +217,102 @@ def recursive_category_bins(x, y, n_segments, min_leaf):
         groups[cat] = str(pd.Series(group).mode().iloc[0])
     return np.array([groups[c] for c in cats], dtype=object), groups, actual_k
 
+
+
+def build_recursive_tree(x, y, min_leaf):
+    """Return the exact best-first recursive split structure used by recursive_numeric_bins."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=int)
+    nodes = {0: {"indices": np.arange(len(x)), "left": None, "right": None,
+                 "threshold": None, "gain": None}}
+    leaves = [0]
+    next_id = 1
+    while True:
+        candidates = []
+        for node_id in leaves:
+            idx = nodes[node_id]["indices"]
+            result = _best_numeric_split(x[idx], y[idx], min_leaf)
+            if result is not None:
+                threshold, gain = result
+                candidates.append((gain * len(idx) / max(len(x), 1), node_id, threshold, gain))
+        if not candidates:
+            break
+        _, node_id, threshold, gain = max(candidates, key=lambda z: z[0])
+        idx = nodes[node_id]["indices"]
+        left_idx = idx[x[idx] <= threshold]
+        right_idx = idx[x[idx] > threshold]
+        left_id, right_id = next_id, next_id + 1
+        next_id += 2
+        nodes[node_id].update(left=left_id, right=right_id,
+                              threshold=float(threshold), gain=float(gain))
+        nodes[left_id] = {"indices": left_idx, "left": None, "right": None,
+                          "threshold": None, "gain": None}
+        nodes[right_id] = {"indices": right_idx, "left": None, "right": None,
+                           "threshold": None, "gain": None}
+        leaves.remove(node_id)
+        leaves.extend([left_id, right_id])
+    leaves.sort(key=lambda node_id: float(np.min(x[nodes[node_id]["indices"]])))
+    for i, node_id in enumerate(leaves, start=1):
+        nodes[node_id]["segment"] = f"S{i}"
+    return nodes, leaves
+
+
+def tree_dot_for_snapshot(part, variable, kind, target_col, default_value, min_leaf):
+    """Build Graphviz DOT for one snapshot, matching the automatic segmentation algorithm."""
+    work = part.loc[part[variable].notna(), [variable, target_col]].copy()
+    if work.empty:
+        return None, "No non-missing observations are available."
+    y = (work[target_col] == default_value).astype(int).to_numpy()
+    if kind == "continuous":
+        values = pd.to_numeric(work[variable], errors="coerce")
+        valid = values.notna()
+        work = work.loc[valid].copy()
+        x = values.loc[valid].astype(float).to_numpy()
+        y = y[valid.to_numpy()]
+        if len(x) < 2 * min_leaf or pd.Series(x).nunique() < 2:
+            return None, "Insufficient observations or distinct values to split."
+        nodes, leaves = build_recursive_tree(x, y, min_leaf)
+        split_text = lambda t: f"{variable} ≤ {t:.6g}?"
+        leaf_label = lambda node_id: nodes[node_id]["segment"]
+    else:
+        cats = work[variable].astype(str).to_numpy()
+        stats = pd.DataFrame({"category": cats, "bad": y}).groupby("category")["bad"].agg(["count", "mean"])
+        ordered = stats.sort_values(["mean", "count"]).index.tolist()
+        cat_to_rank = {cat: i for i, cat in enumerate(ordered)}
+        x = np.array([cat_to_rank[c] for c in cats], dtype=float)
+        if len(x) < 2 * min_leaf or len(ordered) < 2:
+            return None, "Insufficient observations or categories to split."
+        nodes, leaves = build_recursive_tree(x, y, min_leaf)
+        split_text = lambda t: "ODR-ordered categories ≤ " + str([c for c in ordered if cat_to_rank[c] <= t])
+        leaf_label = lambda node_id: nodes[node_id]["segment"]
+
+    # Add population/default/ODR details to every terminal node.
+    for node_id in leaves:
+        idx = nodes[node_id]["indices"]
+        n = len(idx)
+        bad = int(y[idx].sum())
+        nodes[node_id]["leaf_stats"] = (n, bad, bad / n if n else 0)
+
+    lines = ["digraph SegmentationTree {", 'graph [rankdir=TB, bgcolor="transparent", nodesep="0.35", ranksep="0.5"];',
+             'node [shape=box, style="rounded,filled", fontname="Arial", fontsize=10, color="#64748b", fillcolor="#eff6ff", fontcolor="#172554"];',
+             'edge [fontname="Arial", fontsize=9, color="#64748b"];']
+    for node_id, node in nodes.items():
+        if node["left"] is not None:
+            label = split_text(node["threshold"]).replace('"', r'\\"')
+            lines.append(f'{node_id} [label="{label}\\nSplit gain: {node["gain"]:.4f}", fillcolor="#dbeafe"];')
+            lines.append(f'{node_id} -> {node["left"]} [label="Yes"];')
+            lines.append(f'{node_id} -> {node["right"]} [label="No"];')
+        else:
+            if "segment" in node:
+                n, bad, odr = node["leaf_stats"]
+                label = f'{leaf_label(node_id)}\\nN={n:,} | Defaults={bad:,}\\nODR={odr:.2%}'
+                lines.append(f'{node_id} [label="{label}", fillcolor="#dcfce7", color="#16a34a"];')
+            else:
+                lines.append(f'{node_id} [label="Leaf"];')
+    lines.append("}")
+    return "\\n".join(lines), None
+
+
 def classify_columns(df, target_col, snapshot_col, manual_overrides=None):
     manual_overrides = manual_overrides or {}
     result = {}
@@ -858,6 +954,27 @@ else:
         .sort_values(["segment","snapshot"]).style.format({"odr":"{:.2%}"}),
         hide_index=True,use_container_width=True
     )
+
+st.divider()
+section("Selected-variable CART split tree", "View the recursive binary split hierarchy used to create the automatic segments. Each snapshot has its own independently fitted tree.")
+tree_kind = overrides.get(segment_variable, "continuous")
+tree_snapshots = sorted(
+    data.loc[data[snapshot_col].isin(selected_snapshots), snapshot_col].dropna().unique(),
+    key=lambda z: str(z)
+)
+for tree_snap in tree_snapshots:
+    with st.expander(f"Snapshot: {tree_snap}", expanded=(len(tree_snapshots) == 1)):
+        tree_part = data[data[snapshot_col] == tree_snap]
+        dot, tree_error = tree_dot_for_snapshot(
+            tree_part, segment_variable, tree_kind, target_col, default_value, max(int(min_leaf), 2)
+        )
+        if dot:
+            st.graphviz_chart(dot, use_container_width=True)
+            if tree_kind != "continuous":
+                st.caption("Categorical splits use categories ordered by observed default rate within this snapshot. The category lists shown in split nodes define the Yes branch.")
+        else:
+            st.info(tree_error or "No valid split tree could be generated for this snapshot.")
+
 section("Segment explorer and manual adjustments", "Overall portfolio results across all selected snapshots for the chosen variable. Snapshot-specific controls are retained only for manual adjustments.")
 variable=analysis_variable
 sub=summary[summary["variable"]==variable].copy()
