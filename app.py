@@ -432,9 +432,9 @@ def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
-:root{--navy:#14233f;--blue:#3569d4;--ink:#1d2b43;--muted:#718096;--line:#e4eaf2;--canvas:#f4f7fb}
+ :root{--navy:#172B4D;--blue:#3569D4;--teal:#168A72;--amber:#E0A33A;--red:#D65B52;--ink:#25364F;--muted:#718096;--line:#E5EAF1;--canvas:#F6F8FB}
 html,body,[class*="css"],[data-testid="stApp"]{font-family:'DM Sans',sans-serif;color:var(--ink)}
-[data-testid="stAppViewContainer"]{background:radial-gradient(ellipse at 88% 0%,rgba(53,105,212,.07),transparent 28rem),var(--canvas)}
+[data-testid="stAppViewContainer"]{background:var(--canvas)}
 [data-testid="stHeader"]{background:rgba(244,247,251,.86)}
 .block-container{padding-top:1.45rem;padding-bottom:3.5rem;max-width:1540px}
 h1,h2,h3,h4{font-family:'Manrope',sans-serif;letter-spacing:-.035em;color:var(--navy)}
@@ -443,12 +443,12 @@ h1{font-size:2.15rem!important;font-weight:800!important}h2{font-size:1.42rem!im
 .hero:after{content:"";position:absolute;width:330px;height:330px;right:-95px;top:-190px;border-radius:50%;border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 28px rgba(255,255,255,.035),0 0 0 58px rgba(255,255,255,.025)}
 .hero h1{color:#fff!important;margin:0 0 8px!important}.hero p{color:#d9e5f8;margin:0;font-size:15px;max-width:760px}
 .eyebrow{font-size:10px;letter-spacing:.18em;text-transform:uppercase;font-weight:800;color:#9fc2ff;margin-bottom:9px}
-.hero-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:19px}.hero-chip{display:inline-flex;align-items:center;padding:6px 11px;border-radius:999px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);color:#edf4ff;font-size:11px;font-weight:700}
-.section-header{display:flex;align-items:flex-start;gap:13px;margin:29px 0 16px;padding:0 0 12px;border-bottom:1px solid var(--line)}
-.section-marker{flex:0 0 34px;height:34px;display:flex;align-items:center;justify-content:center;border-radius:11px;background:#e9f0ff;color:#2d5fc5;font-size:12px;font-weight:800}
+
+ .section-header{display:flex;align-items:flex-start;gap:11px;margin:25px 0 13px;padding:0 0 10px;border-bottom:1px solid var(--line)}
+ .section-marker{flex:0 0 29px;height:29px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:#E8EEF8;color:#315A91;font-size:11px;font-weight:800}
 .section-title{color:var(--navy);font-family:'Manrope',sans-serif;font-size:19px;line-height:1.25;font-weight:800;letter-spacing:-.035em}
 .section-desc{color:var(--muted);margin-top:5px;margin-bottom:0;font-size:13px;line-height:1.5}
-[data-testid="stMetric"]{background:#fff;border:1px solid var(--line);border-radius:15px;padding:15px 18px;box-shadow:0 5px 16px rgba(25,45,78,.035);min-height:100px}
+[data-testid="stMetric"]{background:#fff;border:1px solid var(--line);border-radius:11px;padding:12px 15px;box-shadow:none;min-height:88px}
 [data-testid="stMetricLabel"]{color:#728198;font-size:12px;font-weight:650}[data-testid="stMetricValue"]{color:var(--navy);font-weight:800;letter-spacing:-.035em}
 [data-testid="stSidebar"]{background:linear-gradient(180deg,#101d34 0%,#172b4d 100%);border-right:1px solid rgba(255,255,255,.06)}
 [data-testid="stSidebar"] *{color:#e8effb}[data-testid="stSidebar"] [data-baseweb="select"] *{color:#1d2b43}[data-testid="stSidebar"] input{color:#1d2b43}
@@ -464,7 +464,7 @@ h1{font-size:2.15rem!important;font-weight:800!important}h2{font-size:1.42rem!im
 [data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
 [data-testid="stExpander"]{background:rgba(255,255,255,.82);border:1px solid var(--line);border-radius:12px}
 [data-testid="stExpander"] summary{font-weight:650;color:#2b3e5b}[data-testid="stAlert"]{border-radius:12px}
-[data-testid="stPlotlyChart"]{background:#fff;border:1px solid var(--line);border-radius:15px;padding:7px 7px 0;box-shadow:0 4px 15px rgba(25,45,78,.025)}
+[data-testid="stPlotlyChart"]{background:#fff;border:1px solid var(--line);border-radius:11px;padding:4px 4px 0;box-shadow:none}
 [data-testid="stProgress"]>div>div{background:#3569d4}hr{border-color:var(--line);margin:24px 0}
 .pill{display:inline-block;padding:5px 10px;border-radius:999px;background:#e7f1ff;color:#2056a9;font-size:12px;font-weight:700;margin-right:6px}
 .panel{background:#fff;border:1px solid var(--line);border-radius:15px;padding:18px 20px;margin:8px 0 16px;box-shadow:0 5px 16px rgba(25,45,78,.03)}
@@ -485,7 +485,32 @@ def section(title, description=None):
         unsafe_allow_html=True
     )
 
+SEGMENT_COLORS = ["#168A72", "#79A84A", "#E0A33A", "#D65B52", "#7B6FA8", "#64748B",
+                   "#2D7FB8", "#B06A9B", "#8A9A5B", "#A66B3D", "#5B8C9A", "#8C8C8C"]
+
+def segment_color_map(segment_names):
+    ordered = sorted([str(x) for x in segment_names if str(x) != "Missing"],
+                     key=lambda x: (0, int(x[1:])) if x.startswith("S") and x[1:].isdigit() else (1, x))
+    colors = {name: SEGMENT_COLORS[i % len(SEGMENT_COLORS)] for i, name in enumerate(ordered)}
+    colors["Missing"] = "#9AA3B2"
+    return colors
+
 def styled_plot(fig, height=420):
+    # Apply a stable segment palette to every chart that uses segment as a trace.
+    trace_names = [str(getattr(trace, "name", "")) for trace in fig.data]
+    color_map = segment_color_map(trace_names)
+    for trace in fig.data:
+        trace_name = str(getattr(trace, "name", ""))
+        if trace_name in color_map:
+            color = color_map[trace_name]
+            if getattr(trace, "type", "") == "bar":
+                trace.marker.color = color
+            elif getattr(trace, "type", "") == "box":
+                trace.marker.color = color
+                trace.line.color = color
+            else:
+                trace.line.color = color
+                trace.marker.color = color
     fig.update_layout(
         template="plotly_white", height=height,
         font=dict(family="DM Sans, Arial", color="#253858"),
@@ -502,15 +527,9 @@ def styled_plot(fig, height=420):
 
 st.markdown("""
 <div class="hero">
-  <div class="eyebrow">Credit risk analytics workspace</div>
+  <div class="eyebrow">Credit risk analytics</div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Discover risk differentiation, assess predictive strength and monitor portfolio behaviour across reporting snapshots.</p>
-  <div class="hero-meta">
-    <span class="hero-chip">◈ Recursive CART segmentation</span>
-    <span class="hero-chip">↗ Snapshot IV analysis</span>
-    <span class="hero-chip">⌁ ODR stability monitoring</span>
-    <span class="hero-chip">▦ Statistical validation</span>
-  </div>
+  <p>Segment portfolios, measure risk differentiation and monitor performance across snapshots.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -526,17 +545,12 @@ with st.sidebar:
     n_segments = st.number_input("Maximum non-missing segments", min_value=2, max_value=12, value=4)
     min_leaf = st.number_input("Minimum accounts per leaf", min_value=10, max_value=1000000, value=100, step=10)
     st.caption("Missing observations form an additional segment.")
-    st.markdown("#### 03 / Interactive analysis")
-    show_heatmap = st.toggle("Enable ODR heatmap", value=True)
-    show_population = st.toggle("Show population share in explorer", value=True)
-    st.markdown("#### 04 / Methodology")
-    st.caption("Recursive binary CART · Tree-based category grouping · Independent snapshot fitting · All-pair crossovers")
-    st.divider()
-    st.caption("Outputs: IV ranking · Cut-offs · ODR curves · Crossovers · Excel")
+    st.markdown("#### 03 / Display")
+    show_heatmap = st.toggle("Show ODR heatmap", value=True)
+    show_population = True
 
 if uploaded is None:
     st.markdown('<div class="panel"><b>Start by uploading your portfolio data</b><p style="color:#64748b;margin-bottom:0">Supported formats include CSV, Excel, SAS7BDAT, SAS XPORT, Parquet, Feather, Stata, SPSS, JSON, Pickle and RDS. The dataset must contain a binary default indicator, a snapshot field and candidate variables.</p></div>', unsafe_allow_html=True)
-    st.info("Your uploaded file is processed in the current Streamlit session.")
     st.stop()
 
 file_ext = uploaded.name.lower().rsplit(".", 1)[-1] if "." in uploaded.name else ""
@@ -1429,4 +1443,4 @@ st.download_button("Download Excel report",data=output.getvalue(),file_name="por
 st.caption("Includes IV ranking, snapshot IV, segment metrics, cut-off mappings and any crossover events.")
 
 st.markdown("---")
-st.caption("Methodology: recursive depth-1 CART splitting; independent per-snapshot re-fitting; missing values retained as an extra segment; additive IV smoothing (0.5). Segment labels can represent different cut-offs in different snapshots.")
+st.caption("Portfolio Segmentation Studio · Credit risk analytics")
