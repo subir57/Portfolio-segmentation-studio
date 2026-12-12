@@ -683,13 +683,6 @@ if filtered_summary.empty:
     st.warning("The current result filters contain no observations. Select at least one variable and snapshot.")
     st.stop()
 
-analysis_variable = st.selectbox(
-    "Choose variable for analysis",
-    options=filtered_ranking["variable"].tolist(),
-    index=0,
-    key="analysis_variable",
-    help="This single selection controls the snapshot IV trend, segment totals, risk ranking, ODR trend and statistical diagnostics."
-)
 a,b,c,d=st.columns(4)
 a.metric("Variables in view",len(filtered_ranking))
 b.metric("Snapshots in view",filtered_summary["snapshot"].nunique())
@@ -706,6 +699,14 @@ fig=px.bar(rank_view,x=rank_col,y="variable",color="type",orientation="h",
            labels={rank_col:rank_metric,"variable":""},title=f"{rank_metric} by variable")
 styled_plot(fig,max(350,60*len(rank_view)+100))
 st.dataframe(filtered_ranking.sort_values(rank_col,ascending=False),hide_index=True,use_container_width=True)
+
+analysis_variable = st.selectbox(
+    "Choose variable for analysis",
+    options=filtered_ranking["variable"].tolist(),
+    index=0,
+    key="analysis_variable",
+    help="This single selection controls snapshot IV and all selected-variable segment and statistical analyses below."
+)
 iv_view=filtered_summary[filtered_summary["variable"]==analysis_variable].copy()
 iv_view=iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
 fig2=px.line(iv_view,x="snapshot_label",y="iv",markers=True,
