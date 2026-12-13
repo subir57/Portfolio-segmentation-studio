@@ -1460,7 +1460,7 @@ def build_iv_gini_figure(df_series, title_text, height=380):
     styled_plot(fig, height)
 
 
-# --------------------------- Visual Report, Image & Findings Export ---------------------------
+# --------------------------- Visual Report, Image, Deck & Findings Export ---------------------------
 
 def apply_export_plot_theme(fig, height=410):
     """Apply the studio Plotly theme without rendering to Streamlit."""
@@ -1952,6 +1952,348 @@ def build_visual_export_bundle(variable, html_report, findings_md, figures, exce
     return buf.getvalue(), png_count, png_error
 
 
+def build_pptx_report(
+    variable,
+    overview_dict,
+    findings,
+    figures,
+    segment_summary=None,
+    mapping_df=None,
+    ratio_summary_df=None
+):
+    """
+    Build a 16:9 executive PowerPoint (.pptx) deck with a title slide,
+    KPI & automated governance findings slide, pooled segment table slide,
+    cut-off/category mapping slide, consecutive ODR ratio summary slide,
+    and one full-bleed chart slide per Plotly figure (rendered as PNG via kaleido).
+    """
+    try:
+        from pptx import Presentation
+        from pptx.util import Inches, Pt
+        from pptx.dml.color import RGBColor
+        from pptx.enum.text import PP_ALIGN
+        from pptx.enum.shapes import MSO_SHAPE
+    except ImportError as exc:
+        raise ImportError(
+            "PowerPoint export requires python-pptx. Install it with: pip install python-pptx"
+        ) from exc
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank_layout = prs.slide_layouts[6]
+
+    NAVY = RGBColor(11, 19, 36)
+    COBALT = RGBColor(29, 78, 216)
+    INK = RGBColor(30, 41, 59)
+    MUTED = RGBColor(100, 116, 139)
+    BORDER = RGBColor(226, 232, 240)
+    LIGHT_BG = RGBColor(248, 250, 252)
+    WHITE = RGBColor(255, 255, 255)
+
+    STATUS_COLORS = {
+        "Strong": RGBColor(13, 148, 136),
+        "Pass": RGBColor(13, 148, 136),
+        "Moderate": RGBColor(29, 78, 216),
+        "Watch": RGBColor(217, 119, 6),
+        "Weak": RGBColor(220, 38, 38),
+        "Review": RGBColor(220, 38, 38),
+    }
+
+    def add_header_footer(slide, title_text, subtitle_text=""):
+        bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.12))
+        bar.fill.solid()
+        bar.fill.fore_color.rgb = COBALT
+        bar.line.fill.background()
+
+        tb = slide.shapes.add_textbox(Inches(0.55), Inches(0.28), Inches(12.2), Inches(0.55))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        p.text = title_text
+        p.font.size = Pt(22)
+        p.font.bold = True
+        p.font.color.rgb = NAVY
+
+        if subtitle_text:
+            sb = slide.shapes.add_textbox(Inches(0.55), Inches(0.78), Inches(12.2), Inches(0.32))
+            sp = sb.text_frame.paragraphs[0]
+            sp.text = subtitle_text
+            sp.font.size = Pt(11.5)
+            sp.font.color.rgb = MUTED
+
+        fb = slide.shapes.add_textbox(Inches(0.55), Inches(7.12), Inches(12.2), Inches(0.28))
+        fp = fb.text_frame.paragraphs[0]
+        fp.text = f"Portfolio Segmentation Studio  |  Variable: {variable}  |  Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        fp.font.size = Pt(9)
+        fp.font.color.rgb = MUTED
+
+    def add_styled_table_slide(title_text, subtitle_text, headers, rows_data, font_size=10.0, max_rows=14):
+        """Render a formatted table slide; truncates cleanly with a note if rows exceed max_rows."""
+        slide = prs.slides.add_slide(blank_layout)
+        add_header_footer(slide, title_text, subtitle_text)
+
+        display_rows = rows_data[:max_rows]
+        n_rows = len(display_rows) + 1
+        n_cols = len(headers)
+        row_height = min(0.46, 5.2 / max(n_rows, 1))
+        table_shape = slide.shapes.add_table(
+            n_rows, n_cols, Inches(0.55), Inches(1.3), Inches(12.2), Inches(row_height * n_rows)
+        )
+        tbl = table_shape.table
+
+        for c_idx, h_text in enumerate(headers):
+            cell = tbl.cell(0, c_idx)
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = NAVY
+            p = cell.text_frame.paragraphs[0]
+            p.text = str(h_text)
+            p.font.size = Pt(font_size + 0.5)
+            p.font.bold = True
+            p.font.color.rgb = WHITE
+
+        for r_idx, row_vals in enumerate(display_rows, start=1):
+            for c_idx, val_text in enumerate(row_vals):
+                cell = tbl.cell(r_idx, c_idx)
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = LIGHT_BG if r_idx % 2 == 0 else WHITE
+                p = cell.text_frame.paragraphs[0]
+                p.text = str(val_text)
+                p.font.size = Pt(font_size)
+                p.font.color.rgb = INK
+
+        if len(rows_data) > max_rows:
+            note = slide.shapes.add_textbox(Inches(0.55), Inches(6.65), Inches(12.2), Inches(0.35))
+            np_p = note.text_frame.paragraphs[0]
+            np_p.text = f"Showing first {max_rows} of {len(rows_data)} rows. Refer to the accompanying Excel workbook for the complete table."
+            np_p.font.size = Pt(9.5)
+            np_p.font.italic = True
+            np_p.font.color.rgb = MUTED
+
+    # ---------------- Slide 1: Title Slide ----------------
+    slide1 = prs.slides.add_slide(blank_layout)
+    bg = slide1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = NAVY
+    bg.line.fill.background()
+
+    accent = slide1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.8), Inches(1.55), Inches(1.1), Inches(0.08))
+    accent.fill.solid()
+    accent.fill.fore_color.rgb = RGBColor(52, 211, 153)
+    accent.line.fill.background()
+
+    eyebrow = slide1.shapes.add_textbox(Inches(0.8), Inches(1.8), Inches(11.5), Inches(0.4))
+    ep = eyebrow.text_frame.paragraphs[0]
+    ep.text = "CREDIT RISK MODEL GOVERNANCE & ANALYTICS"
+    ep.font.size = Pt(12)
+    ep.font.bold = True
+    ep.font.color.rgb = RGBColor(147, 197, 253)
+
+    title_box = slide1.shapes.add_textbox(Inches(0.8), Inches(2.25), Inches(11.5), Inches(1.4))
+    ttf = title_box.text_frame
+    ttf.word_wrap = True
+    tp = ttf.paragraphs[0]
+    tp.text = f"Portfolio Segmentation Review\n{variable}"
+    tp.font.size = Pt(40)
+    tp.font.bold = True
+    tp.font.color.rgb = WHITE
+
+    meta_box = slide1.shapes.add_textbox(Inches(0.8), Inches(4.25), Inches(11.5), Inches(1.4))
+    mtf = meta_box.text_frame
+    mtf.word_wrap = True
+    mp = mtf.paragraphs[0]
+    mp.text = (
+        f"Rule Mode: {overview_dict.get('segmentation_rule_mode', '')}\n"
+        f"Variable Type: {overview_dict.get('variable_type', '')}   |   "
+        f"Snapshots Included: {overview_dict.get('snapshots_included', 0)}\n"
+        f"Generated: {datetime.now().strftime('%B %d, %Y at %H:%M')}"
+    )
+    mp.font.size = Pt(15)
+    mp.font.color.rgb = RGBColor(203, 213, 225)
+
+    # ---------------- Slide 2: KPI Summary & Automated Findings ----------------
+    slide2 = prs.slides.add_slide(blank_layout)
+    add_header_footer(
+        slide2,
+        f"Executive Summary & Governance Findings · {variable}",
+        f"Rule Mode: {overview_dict.get('segmentation_rule_mode', '')}"
+    )
+
+    auc_str = f"{overview_dict['pooled_auc']:.4f}" if pd.notna(overview_dict.get("pooled_auc")) else "—"
+    gini_str = f"{overview_dict['pooled_gini']:.4f}" if pd.notna(overview_dict.get("pooled_gini")) else "—"
+    kpis = [
+        ("POOLED IV", f"{overview_dict.get('pooled_iv', 0.0):.4f}"),
+        ("POOLED ROC-AUC", auc_str),
+        ("POOLED GINI", gini_str),
+        ("OBSERVATIONS", f"{overview_dict.get('account_snapshot_observations', 0):,}"),
+        ("DEFAULTS", f"{overview_dict.get('defaults_across_segment_snapshots', 0):,}"),
+    ]
+
+    card_w = Inches(2.28)
+    gap = Inches(0.2)
+    start_x = Inches(0.55)
+    for idx, (label, val) in enumerate(kpis):
+        left = start_x + idx * (card_w + gap)
+        card = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, left, Inches(1.2), card_w, Inches(1.05))
+        card.fill.solid()
+        card.fill.fore_color.rgb = LIGHT_BG
+        card.line.color.rgb = BORDER
+
+        tb = slide2.shapes.add_textbox(left + Inches(0.14), Inches(1.3), card_w - Inches(0.28), Inches(0.85))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p1 = tf.paragraphs[0]
+        p1.text = label
+        p1.font.size = Pt(9.5)
+        p1.font.bold = True
+        p1.font.color.rgb = MUTED
+
+        p2 = tf.add_paragraph()
+        p2.text = val
+        p2.font.size = Pt(20)
+        p2.font.bold = True
+        p2.font.color.rgb = NAVY
+
+    y_pos = Inches(2.45)
+    row_h = Inches(0.84)
+    for item in findings[:5]:
+        fcard = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.55), y_pos, Inches(12.2), row_h)
+        fcard.fill.solid()
+        fcard.fill.fore_color.rgb = WHITE
+        fcard.line.color.rgb = BORDER
+
+        status_color = STATUS_COLORS.get(item["status"], MUTED)
+        pill = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.72), y_pos + Inches(0.14), Inches(1.1), Inches(0.28))
+        pill.fill.solid()
+        pill.fill.fore_color.rgb = status_color
+        pill.line.fill.background()
+        pp = pill.text_frame.paragraphs[0]
+        pp.text = item["status"].upper()
+        pp.alignment = PP_ALIGN.CENTER
+        pp.font.size = Pt(8.5)
+        pp.font.bold = True
+        pp.font.color.rgb = WHITE
+
+        ftb = slide2.shapes.add_textbox(Inches(1.98), y_pos + Inches(0.08), Inches(10.6), row_h - Inches(0.12))
+        ftf = ftb.text_frame
+        ftf.word_wrap = True
+        fp1 = ftf.paragraphs[0]
+        fp1.text = f"{item['category']}: {item['headline']}"
+        fp1.font.size = Pt(11.5)
+        fp1.font.bold = True
+        fp1.font.color.rgb = NAVY
+
+        fp2 = ftf.add_paragraph()
+        fp2.text = item["detail"]
+        fp2.font.size = Pt(9.5)
+        fp2.font.color.rgb = INK
+
+        y_pos += row_h + Inches(0.1)
+
+    # ---------------- Slide 3: Pooled Segment Summary Table ----------------
+    if segment_summary is not None and not segment_summary.empty:
+        seg_rows = [
+            [
+                str(r.segment),
+                f"{int(r.account_snapshot_count):,}",
+                f"{int(r.defaults):,}",
+                f"{r.odr:.2%}" if pd.notna(r.odr) else "—",
+                f"{r.account_share:.2%}" if pd.notna(r.account_share) else "—"
+            ]
+            for r in segment_summary[["segment", "account_snapshot_count", "defaults", "odr", "account_share"]].itertuples(index=False)
+        ]
+        add_styled_table_slide(
+            title_text=f"Pooled Segment Risk Profile · {variable}",
+            subtitle_text="Aggregated observations, defaults, ODR, and population share across selected snapshots",
+            headers=["Segment", "Observations", "Defaults", "Observed Default Rate (ODR)", "Population Share"],
+            rows_data=seg_rows,
+            font_size=10.5
+        )
+
+    # ---------------- Slide 4: Decision Boundaries / Category Mapping ----------------
+    if mapping_df is not None and not mapping_df.empty:
+        mp_cols = [c for c in ["segment", "cutoff", "category"] if c in mapping_df.columns]
+        mp_clean = mapping_df[mp_cols].drop_duplicates().copy()
+        if not mp_clean.empty:
+            headers_map = {
+                "segment": "Segment / Boundary",
+                "cutoff": "Numeric Cut-off Threshold",
+                "category": "Category Value"
+            }
+            mp_headers = [headers_map.get(c, c.title()) for c in mp_cols]
+            mp_rows = []
+            for row in mp_clean.itertuples(index=False):
+                formatted = []
+                for col_name, val in zip(mp_cols, row):
+                    if col_name == "cutoff" and pd.notna(val):
+                        formatted.append(f"{float(val):.6g}")
+                    else:
+                        formatted.append("—" if pd.isna(val) else str(val))
+                mp_rows.append(formatted)
+
+            add_styled_table_slide(
+                title_text=f"Decision Boundaries & Category Mapping · {variable}",
+                subtitle_text=f"Unified segmentation rules applied across snapshots ({overview_dict.get('segmentation_rule_mode', '')})",
+                headers=mp_headers,
+                rows_data=mp_rows,
+                font_size=10.0,
+                max_rows=14
+            )
+
+    # ---------------- Slide 5: Consecutive-Segment ODR Ratio Summary ----------------
+    if ratio_summary_df is not None and not ratio_summary_df.empty:
+        req_cols = [
+            "segment_ratio_pair", "numerator_band", "denominator_band",
+            "mean_ratio", "min_ratio", "max_ratio", "std_dev", "snapshots_above_1x"
+        ]
+        if all(c in ratio_summary_df.columns for c in req_cols):
+            rat_rows = [
+                [
+                    str(r.segment_ratio_pair),
+                    str(r.numerator_band),
+                    str(r.denominator_band),
+                    f"{r.mean_ratio:.2f}x" if pd.notna(r.mean_ratio) else "—",
+                    f"{r.min_ratio:.2f}x" if pd.notna(r.min_ratio) else "—",
+                    f"{r.max_ratio:.2f}x" if pd.notna(r.max_ratio) else "—",
+                    f"{r.std_dev:.2f}x" if pd.notna(r.std_dev) else "—",
+                    str(r.snapshots_above_1x)
+                ]
+                for r in ratio_summary_df[req_cols].itertuples(index=False)
+            ]
+            add_styled_table_slide(
+                title_text=f"Consecutive-Segment ODR Separation Summary · {variable}",
+                subtitle_text="Relative ODR ratios between adjacent segments (Higher-ODR / Lower-ODR) with cutoff/category bands",
+                headers=[
+                    "Ratio Pair", "Numerator Band", "Denominator Band",
+                    "Mean", "Min", "Max", "Std Dev", "Snaps > 1x"
+                ],
+                rows_data=rat_rows,
+                font_size=9.5,
+                max_rows=12
+            )
+
+    # ---------------- Slide 6+: Diagnostic Chart Slides ----------------
+    embedded_charts = 0
+    for _slug, chart_title, fig in figures:
+        slide = prs.slides.add_slide(blank_layout)
+        add_header_footer(slide, chart_title)
+        try:
+            img_bytes = fig.to_image(format="png", width=1200, height=560, scale=2)
+            slide.shapes.add_picture(io.BytesIO(img_bytes), Inches(0.55), Inches(1.22), width=Inches(12.2))
+            embedded_charts += 1
+        except Exception:
+            note = slide.shapes.add_textbox(Inches(1.0), Inches(3.2), Inches(11.3), Inches(1.0))
+            np_p = note.text_frame.paragraphs[0]
+            np_p.text = "Static PNG chart unavailable. Install kaleido (pip install -U kaleido) to embed chart images."
+            np_p.alignment = PP_ALIGN.CENTER
+            np_p.font.size = Pt(14)
+            np_p.font.color.rgb = MUTED
+
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue(), embedded_charts
+
+
 # --------------------------- Header & Sidebar ---------------------------
 
 st.markdown("""
@@ -2027,7 +2369,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks, plots, and findings.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks, PowerPoint decks, plots, and findings.</div>
         </div>
       </div>
     </div>
@@ -3180,10 +3522,10 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 use_container_width=True
             )
 
-# --------------------------- 04. Workbook, Visual Report & Findings Export ---------------------------
+# --------------------------- 04. Workbook, Visual Report, Deck & Findings Export ---------------------------
 
 st.divider()
-section("04 · Export workbooks, plots & findings", "Download Excel workbooks, an interactive HTML executive report, or a ZIP bundle with high-resolution PNG images and automated governance findings.")
+section("04 · Export workbooks, deck, plots & findings", "Download Excel workbooks, an executive PowerPoint deck (.pptx), an interactive HTML report, or a ZIP bundle with high-resolution PNG images and automated governance findings.")
 
 selected_variable = analysis_variable
 selected_summary = downstream_summary[downstream_summary["variable"] == selected_variable].copy()
@@ -3346,8 +3688,8 @@ with exp2:
 
 with exp3:
     with st.container(border=True):
-        st.markdown(f"**Plots, Images & Findings (`{selected_variable}`)**")
-        st.caption("Self-contained HTML executive report + ZIP bundle with all 13 plots (high-res PNG images), automated governance findings, and Excel data.")
+        st.markdown(f"**Plots, Deck & Findings (`{selected_variable}`)**")
+        st.caption("Generates an executive PowerPoint deck (.pptx), interactive HTML report, and ZIP bundle with all high-res PNG plots and governance findings.")
 
         bundle_sig = (
             config_key,
@@ -3356,8 +3698,8 @@ with exp3:
         )
         cached_bundle = st.session_state.get("visual_export_cache")
 
-        if st.button("Generate Plots, Images & Findings", type="primary", use_container_width=True, key="gen_visual_bundle_btn"):
-            with st.spinner("Generating executive findings, interactive report, and high-res plot images..."):
+        if st.button("Generate Deck, Plots & Findings", type="primary", use_container_width=True, key="gen_visual_bundle_btn"):
+            with st.spinner("Building executive findings, PowerPoint deck, HTML report, and high-res plot images..."):
                 overview_dict = selected_overview.iloc[0].to_dict()
                 exec_findings = generate_executive_findings(
                     variable=selected_variable,
@@ -3402,10 +3744,28 @@ with exp3:
                 zip_bytes, png_count, png_error = build_visual_export_bundle(
                     selected_variable, html_report, findings_md, export_figs, selected_output.getvalue()
                 )
+
+                pptx_bytes, pptx_charts, pptx_error = None, 0, None
+                try:
+                    pptx_bytes, pptx_charts = build_pptx_report(
+                        variable=selected_variable,
+                        overview_dict=overview_dict,
+                        findings=exec_findings,
+                        figures=export_figs,
+                        segment_summary=selected_segment_summary,
+                        mapping_df=selected_mapping,
+                        ratio_summary_df=ratio_summary_df
+                    )
+                except Exception as exc:
+                    pptx_error = str(exc)
+
                 st.session_state["visual_export_cache"] = {
                     "sig": bundle_sig,
                     "html": html_report.encode("utf-8"),
                     "zip": zip_bytes,
+                    "pptx": pptx_bytes,
+                    "pptx_charts": pptx_charts,
+                    "pptx_error": pptx_error,
                     "png_count": png_count,
                     "total_figs": len(export_figs),
                     "png_error": png_error,
@@ -3415,6 +3775,18 @@ with exp3:
 
         if cached_bundle and cached_bundle.get("sig") == bundle_sig:
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(selected_variable))
+            if cached_bundle.get("pptx"):
+                st.download_button(
+                    "Download Executive Deck (.pptx)",
+                    data=cached_bundle["pptx"],
+                    file_name=f"{safe_name}_executive_deck.pptx",
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    type="primary",
+                    use_container_width=True
+                )
+            elif cached_bundle.get("pptx_error"):
+                st.warning(cached_bundle["pptx_error"])
+
             st.download_button(
                 "Download Visual Report (.html)",
                 data=cached_bundle["html"],
@@ -3432,7 +3804,7 @@ with exp3:
             if cached_bundle["png_count"] > 0:
                 st.success(f"Bundled {cached_bundle['png_count']}/{cached_bundle['total_figs']} high-res PNG images.")
             else:
-                st.info("Plots saved as interactive HTML inside the ZIP. Install `kaleido` (`pip install -U kaleido`) to enable static PNG export.")
+                st.info("Install `kaleido` (`pip install -U kaleido`) to embed static PNG charts in the deck and ZIP.")
 
 # Optional live preview of generated findings right below the export cards
 cached_bundle = st.session_state.get("visual_export_cache")
