@@ -851,6 +851,62 @@ def compute_consecutive_segment_ratios(detail_for_variable, mapping_df=None, var
     return ratio_df, pd.DataFrame(summary_rows)
 
 
+def compute_hhi_over_snapshots(detail_for_variable):
+    """
+    Calculate Herfindahl-Hirschman Index (HHI) and Normalized HHI on segment
+    population shares for each snapshot and for the pooled portfolio.
+    Returns (snapshot_hhi_df, overall_hhi_dict).
+    """
+    if detail_for_variable is None or detail_for_variable.empty:
+        return pd.DataFrame(), None
+
+    d = detail_for_variable.copy()
+    records = []
+    for snap, grp in d.groupby("snapshot", dropna=True):
+        seg_counts = grp.groupby("segment", dropna=False)["count"].sum()
+        seg_counts = seg_counts[seg_counts > 0]
+        total_n = float(seg_counts.sum())
+        k = int(len(seg_counts))
+        if total_n <= 0 or k == 0:
+            continue
+        shares = seg_counts.to_numpy(dtype=float) / total_n
+        hhi = float(np.sum(shares ** 2))
+        hhi_10000 = hhi * 10000.0
+        norm_hhi = float((hhi - (1.0 / k)) / (1.0 - (1.0 / k))) if k > 1 else np.nan
+        records.append({
+            "snapshot": snap,
+            "snapshot_label": str(snap),
+            "segments": k,
+            "population": int(total_n),
+            "hhi": hhi,
+            "hhi_10000": hhi_10000,
+            "normalized_hhi": norm_hhi
+        })
+
+    hhi_df = pd.DataFrame(records)
+    if not hhi_df.empty:
+        hhi_df = hhi_df.sort_values("snapshot", key=lambda col: col.astype(str)).reset_index(drop=True)
+
+    # Pooled HHI across all snapshots combined
+    pooled_counts = d.groupby("segment", dropna=False)["count"].sum()
+    pooled_counts = pooled_counts[pooled_counts > 0]
+    pooled_n = float(pooled_counts.sum())
+    pooled_k = int(len(pooled_counts))
+    overall_hhi = None
+    if pooled_n > 0 and pooled_k > 0:
+        p_shares = pooled_counts.to_numpy(dtype=float) / pooled_n
+        p_hhi = float(np.sum(p_shares ** 2))
+        overall_hhi = {
+            "segments": pooled_k,
+            "population": int(pooled_n),
+            "hhi": p_hhi,
+            "hhi_10000": p_hhi * 10000.0,
+            "normalized_hhi": float((p_hhi - (1.0 / pooled_k)) / (1.0 - (1.0 / pooled_k))) if pooled_k > 1 else np.nan
+        }
+
+    return hhi_df, overall_hhi
+
+
 # --------------------------- Institutional UI Theme & Helpers ---------------------------
 
 st.markdown("""
@@ -1460,6 +1516,48 @@ def build_iv_gini_figure(df_series, title_text, height=380):
     styled_plot(fig, height)
 
 
+def build_hhi_figure(hhi_df, title_text, height=380):
+    """Build time-series chart of HHI and Normalized HHI across snapshots."""
+    plot_df = hhi_df.sort_values("snapshot", key=lambda col: col.astype(str)).copy()
+    plot_df["snapshot_label"] = plot_df["snapshot"].astype(str)
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["hhi"],
+            mode="lines+markers",
+            name="HHI (0–1)",
+            line=dict(color="#1D4ED8", width=2.6),
+            marker=dict(size=7, color="#1D4ED8"),
+            customdata=np.column_stack([plot_df["hhi_10000"], plot_df["segments"]]),
+            hovertemplate=(
+                "Snapshot: %{x}<br>HHI: %{y:.4f}<br>"
+                "HHI (0–10,000): %{customdata[0]:,.1f}<br>"
+                "Segments (K): %{customdata[1]}<extra></extra>"
+            )
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["normalized_hhi"],
+            mode="lines+markers",
+            name="Normalized HHI (H*)",
+            line=dict(color="#D97706", width=2.6, dash="dash"),
+            marker=dict(size=7, symbol="diamond", color="#D97706"),
+            hovertemplate="Snapshot: %{x}<br>Normalized HHI: %{y:.4f}<extra></extra>"
+        )
+    )
+    fig.update_layout(
+        title=title_text,
+        xaxis_title="Snapshot",
+        yaxis_title="Concentration Index (0–1)"
+    )
+    fig.update_yaxes(range=[0, 1.05])
+    styled_plot(fig, height)
+
+
 # --------------------------- Visual Report, Image, Deck & Findings Export ---------------------------
 
 def apply_export_plot_theme(fig, height=410):
@@ -1506,7 +1604,7 @@ def apply_export_plot_theme(fig, height=410):
 def generate_executive_findings(
     variable, var_type, rule_mode, active_iv, active_auc, active_gini,
     manual_summary, segment_summary, share_data, overall_chi2,
-    snap_tests, cross_df, ratio_summary_df
+    snap_tests, cross_df, ratio_summary_df, hhi_df=None, overall_hhi=None
 ):
     """Generate structured, data-driven credit risk governance findings."""
     findings = []
@@ -1591,7 +1689,7 @@ def generate_executive_findings(
             )
         })
 
-    # 5. Population Concentration & Stability
+    # 5. Population Distribution & Stability
     if segment_summary is not None and not segment_summary.empty:
         largest = segment_summary.sort_values("account_share", ascending=False).iloc[0]
         smallest = segment_summary.sort_values("account_share", ascending=True).iloc[0]
@@ -1614,13 +1712,43 @@ def generate_executive_findings(
             )
         })
 
+    # 6. Population Concentration (HHI & Normalized HHI)
+    if overall_hhi is not None:
+        p_hhi = overall_hhi["hhi"]
+        p_nhhi = overall_hhi["normalized_hhi"]
+        nhhi_txt = f"{p_nhhi:.4f}" if pd.notna(p_nhhi) else "N/A"
+
+        if pd.notna(p_nhhi) and p_nhhi >= 0.40:
+            hhi_status = "Review"
+        elif pd.notna(p_nhhi) and p_nhhi >= 0.25:
+            hhi_status = "Watch"
+        else:
+            hhi_status = "Pass"
+
+        snap_hhi_txt = ""
+        if hhi_df is not None and not hhi_df.empty and hhi_df["normalized_hhi"].notna().any():
+            snap_hhi_txt = (
+                f" Snapshot Normalized HHI ranged from {hhi_df['normalized_hhi'].min():.4f} "
+                f"to {hhi_df['normalized_hhi'].max():.4f} (mean HHI {hhi_df['hhi'].mean():.4f})."
+            )
+
+        findings.append({
+            "category": "Population Concentration (HHI)",
+            "status": hhi_status,
+            "headline": f"Pooled HHI of {p_hhi:.4f} ({overall_hhi['hhi_10000']:,.0f}/10,000) and Normalized HHI of {nhhi_txt}",
+            "detail": (
+                f"Evaluated across {overall_hhi['segments']} populated segments.{snap_hhi_txt} "
+                "Lower Normalized HHI indicates balanced population distribution across risk segments."
+            )
+        })
+
     return findings
 
 
 def build_export_figures(
     variable, filtered_ranking, portfolio_odr, segment_summary,
     manual_summary, manual_detail, share_data, odr_pivot,
-    snap_tests, box_data, ratio_df, ratio_summary_df
+    snap_tests, box_data, ratio_df, ratio_summary_df, hhi_df=None
 ):
     """Build all styled Plotly figures for the active variable export."""
     figures = []
@@ -1785,6 +1913,17 @@ def build_export_figures(
         fig_rat.update_layout(title=f"13 · Consecutive-Segment ODR Ratio Over Time · {variable}", xaxis_title="Snapshot", yaxis_title="Relative ODR Ratio (x)")
         figures.append(("13_consecutive_odr_ratios", f"Consecutive-Segment ODR Ratio Over Time · {variable}", apply_export_plot_theme(fig_rat, 410)))
 
+    # 14. Population Concentration (HHI & Normalized HHI)
+    if hhi_df is not None and not hhi_df.empty:
+        hdf = hhi_df.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        hdf["snapshot_label"] = hdf["snapshot"].astype(str)
+        fig_hhi = go.Figure()
+        fig_hhi.add_trace(go.Scatter(x=hdf["snapshot_label"], y=hdf["hhi"], mode="lines+markers", name="HHI (0–1)", line=dict(color="#1D4ED8", width=2.5)))
+        fig_hhi.add_trace(go.Scatter(x=hdf["snapshot_label"], y=hdf["normalized_hhi"], mode="lines+markers", name="Normalized HHI (H*)", line=dict(color="#D97706", width=2.5, dash="dash")))
+        fig_hhi.update_layout(title=f"14 · Population Concentration (HHI & Normalized HHI) · {variable}", xaxis_title="Snapshot", yaxis_title="Concentration Index (0–1)")
+        fig_hhi.update_yaxes(range=[0, 1.05])
+        figures.append(("14_population_hhi_trend", f"Population Concentration (HHI & Normalized HHI) · {variable}", apply_export_plot_theme(fig_hhi, 370)))
+
     return figures
 
 
@@ -1920,10 +2059,10 @@ def build_html_report(variable, overview_dict, findings, figures, tables_dict):
 </html>"""
 
 
-def build_visual_export_bundle(variable, html_report, findings_md, figures, excel_bytes):
+def build_visual_export_bundle(variable, html_report, findings_md, figures, excel_bytes, pptx_bytes=None):
     """
-    Package HTML report, Markdown findings, Excel workbook, and all plots (as PNGs if kaleido
-    is installed, otherwise standalone HTML plots) into a single ZIP archive.
+    Package HTML report, Markdown findings, Excel workbook, PowerPoint deck, and all plots
+    (as PNGs if kaleido is installed, otherwise standalone HTML plots) into a single ZIP archive.
     """
     buf = io.BytesIO()
     png_count = 0
@@ -1935,6 +2074,8 @@ def build_visual_export_bundle(variable, html_report, findings_md, figures, exce
         zf.writestr(f"{safe_var}_Executive_Findings.md", findings_md.encode("utf-8"))
         if excel_bytes:
             zf.writestr(f"{safe_var}_complete_analysis.xlsx", excel_bytes)
+        if pptx_bytes:
+            zf.writestr(f"{safe_var}_Executive_Deck.pptx", pptx_bytes)
 
         for slug, _title, fig in figures:
             try:
@@ -1959,13 +2100,15 @@ def build_pptx_report(
     figures,
     segment_summary=None,
     mapping_df=None,
-    ratio_summary_df=None
+    ratio_summary_df=None,
+    hhi_df=None
 ):
     """
     Build a 16:9 executive PowerPoint (.pptx) deck with a title slide,
     KPI & automated governance findings slide, pooled segment table slide,
     cut-off/category mapping slide, consecutive ODR ratio summary slide,
-    and one full-bleed chart slide per Plotly figure (rendered as PNG via kaleido).
+    HHI concentration summary slide, and one full-bleed chart slide per
+    Plotly figure (rendered as PNG via kaleido).
     """
     try:
         from pptx import Presentation
@@ -2154,16 +2297,16 @@ def build_pptx_report(
         p2.font.bold = True
         p2.font.color.rgb = NAVY
 
-    y_pos = Inches(2.45)
-    row_h = Inches(0.84)
-    for item in findings[:5]:
+    y_pos = Inches(2.40)
+    row_h = Inches(0.71)
+    for item in findings[:6]:
         fcard = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.55), y_pos, Inches(12.2), row_h)
         fcard.fill.solid()
         fcard.fill.fore_color.rgb = WHITE
         fcard.line.color.rgb = BORDER
 
         status_color = STATUS_COLORS.get(item["status"], MUTED)
-        pill = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.72), y_pos + Inches(0.14), Inches(1.1), Inches(0.28))
+        pill = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.72), y_pos + Inches(0.12), Inches(1.1), Inches(0.26))
         pill.fill.solid()
         pill.fill.fore_color.rgb = status_color
         pill.line.fill.background()
@@ -2174,21 +2317,21 @@ def build_pptx_report(
         pp.font.bold = True
         pp.font.color.rgb = WHITE
 
-        ftb = slide2.shapes.add_textbox(Inches(1.98), y_pos + Inches(0.08), Inches(10.6), row_h - Inches(0.12))
+        ftb = slide2.shapes.add_textbox(Inches(1.98), y_pos + Inches(0.06), Inches(10.6), row_h - Inches(0.10))
         ftf = ftb.text_frame
         ftf.word_wrap = True
         fp1 = ftf.paragraphs[0]
         fp1.text = f"{item['category']}: {item['headline']}"
-        fp1.font.size = Pt(11.5)
+        fp1.font.size = Pt(11.0)
         fp1.font.bold = True
         fp1.font.color.rgb = NAVY
 
         fp2 = ftf.add_paragraph()
         fp2.text = item["detail"]
-        fp2.font.size = Pt(9.5)
+        fp2.font.size = Pt(9.0)
         fp2.font.color.rgb = INK
 
-        y_pos += row_h + Inches(0.1)
+        y_pos += row_h + Inches(0.07)
 
     # ---------------- Slide 3: Pooled Segment Summary Table ----------------
     if segment_summary is not None and not segment_summary.empty:
@@ -2272,7 +2415,29 @@ def build_pptx_report(
                 max_rows=12
             )
 
-    # ---------------- Slide 6+: Diagnostic Chart Slides ----------------
+    # ---------------- Slide 6: Population Concentration (HHI & Normalized HHI) ----------------
+    if hhi_df is not None and not hhi_df.empty:
+        hhi_rows = [
+            [
+                str(r.snapshot),
+                f"{int(r.segments)}",
+                f"{int(r.population):,}",
+                f"{r.hhi:.4f}",
+                f"{r.hhi_10000:,.1f}",
+                f"{r.normalized_hhi:.4f}" if pd.notna(r.normalized_hhi) else "—"
+            ]
+            for r in hhi_df[["snapshot", "segments", "population", "hhi", "hhi_10000", "normalized_hhi"]].itertuples(index=False)
+        ]
+        add_styled_table_slide(
+            title_text=f"Population Concentration (HHI & Normalized HHI) · {variable}",
+            subtitle_text="Snapshot-level Herfindahl-Hirschman Index (0–1 and 0–10,000 scales) and Normalized HHI (H*)",
+            headers=["Snapshot", "Segments (K)", "Population", "HHI (0–1)", "HHI (0–10,000)", "Normalized HHI (H*)"],
+            rows_data=hhi_rows,
+            font_size=10.0,
+            max_rows=14
+        )
+
+    # ---------------- Slide 7+: Diagnostic Chart Slides ----------------
     embedded_charts = 0
     for _slug, chart_title, fig in figures:
         slide = prs.slides.add_slide(blank_layout)
@@ -2284,7 +2449,7 @@ def build_pptx_report(
         except Exception:
             note = slide.shapes.add_textbox(Inches(1.0), Inches(3.2), Inches(11.3), Inches(1.0))
             np_p = note.text_frame.paragraphs[0]
-            np_p.text = "Static PNG chart unavailable. Install kaleido (pip install -U kaleido) to embed chart images."
+            np_p.text = "Static PNG chart unavailable. Install kaleido (pip install kaleido==0.2.1) to embed chart images."
             np_p.alignment = PP_ALIGN.CENTER
             np_p.font.size = Pt(14)
             np_p.font.color.rgb = MUTED
@@ -2300,10 +2465,10 @@ st.markdown("""
 <div class="hero">
   <div class="hero-top">
     <div class="eyebrow"><span class="eyebrow-dot"></span>Credit Risk Model Governance &amp; Analytics</div>
-    <div class="hero-chip">Pooled CART · WoE / IV · AUC &amp; Gini · χ² Heterogeneity</div>
+    <div class="hero-chip">Pooled CART · WoE / IV · AUC &amp; Gini · χ² &amp; HHI</div>
   </div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Fit pooled decision-tree splits across all selected snapshots to obtain unified IV, AUC &amp; Gini rankings, apply expert overrides or single-snapshot refits, and validate cohort heterogeneity over time.</p>
+  <p>Fit pooled decision-tree splits across all selected snapshots to obtain unified IV, AUC &amp; Gini rankings, apply expert overrides or single-snapshot refits, and validate cohort heterogeneity and concentration over time.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -2369,7 +2534,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks, PowerPoint decks, plots, and findings.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track HHI concentration &amp; ODR ratios, and export workbooks, PowerPoint decks, plots, and findings.</div>
         </div>
       </div>
     </div>
@@ -2734,6 +2899,8 @@ ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(
     variable=analysis_variable,
     kind=overrides.get(analysis_variable, "continuous")
 )
+
+hhi_df, overall_hhi = compute_hhi_over_snapshots(test_detail)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
@@ -3522,6 +3689,45 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 use_container_width=True
             )
 
+    st.divider()
+    st.markdown("### 6. Population concentration validation · HHI & Normalized HHI over snapshots")
+    st.caption(
+        "Measures segment population concentration per snapshot: "
+        "$\\text{HHI} = \\sum p_i^2$ (0–1 and 0–10,000 scales) and "
+        "$\\text{Normalized HHI} = (\\text{HHI} - 1/K) / (1 - 1/K)$."
+    )
+    if hhi_df.empty or overall_hhi is None:
+        st.info("Insufficient segment population data to compute HHI across snapshots.")
+    else:
+        hc1, hc2, hc3, hc4 = st.columns(4)
+        hc1.metric("Pooled HHI", f"{overall_hhi['hhi']:.4f}")
+        hc2.metric(
+            "Pooled Normalized HHI",
+            f"{overall_hhi['normalized_hhi']:.4f}" if pd.notna(overall_hhi["normalized_hhi"]) else "—"
+        )
+        hc3.metric("Mean Snapshot HHI", f"{hhi_df['hhi'].mean():.4f}")
+        hc4.metric(
+            "Max Snapshot Normalized HHI",
+            f"{hhi_df['normalized_hhi'].max():.4f}" if hhi_df["normalized_hhi"].notna().any() else "—"
+        )
+
+        build_hhi_figure(
+            hhi_df,
+            title_text=f"Population concentration (HHI & Normalized HHI) over time · {test_variable}",
+            height=380
+        )
+
+        with st.expander("View snapshot-level HHI & Normalized HHI table"):
+            st.dataframe(
+                hhi_df[["snapshot", "segments", "population", "hhi", "hhi_10000", "normalized_hhi"]].style.format({
+                    "hhi": "{:.4f}",
+                    "hhi_10000": "{:,.1f}",
+                    "normalized_hhi": "{:.4f}"
+                }),
+                hide_index=True,
+                use_container_width=True
+            )
+
 # --------------------------- 04. Workbook, Visual Report, Deck & Findings Export ---------------------------
 
 st.divider()
@@ -3606,6 +3812,8 @@ selected_overview = pd.DataFrame([{
     "pooled_iv": active_iv,
     "pooled_auc": active_auc,
     "pooled_gini": active_gini,
+    "pooled_hhi": overall_hhi["hhi"] if overall_hhi else np.nan,
+    "pooled_normalized_hhi": overall_hhi["normalized_hhi"] if overall_hhi else np.nan,
     "account_snapshot_observations": int(selected_detail["count"].sum()) if not selected_detail.empty else 0,
     "defaults_across_segment_snapshots": int(selected_detail["defaults"].sum()) if not selected_detail.empty else 0
 }])
@@ -3619,6 +3827,9 @@ with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
     selected_mapping.to_excel(writer, sheet_name="Cutoffs_Category_Map", index=False)
     selected_odr_pivot.to_excel(writer, sheet_name="ODR_by_Snapshot", index=True)
     selected_share_export.to_excel(writer, sheet_name="Account_Share", index=False)
+    (hhi_df.drop(columns=["snapshot_label"]) if not hhi_df.empty else pd.DataFrame()).to_excel(
+        writer, sheet_name="Population_HHI", index=False
+    )
     selected_portfolio_odr.to_excel(writer, sheet_name="Portfolio_ODR", index=False)
     pd.DataFrame(selected_overall_rows).to_excel(writer, sheet_name="ChiSquare_Overall", index=False)
     selected_contingency.to_excel(writer, sheet_name="Overall_Contingency", index=False)
@@ -3664,7 +3875,7 @@ exp1, exp2, exp3 = st.columns(3)
 with exp1:
     with st.container(border=True):
         st.markdown(f"**Active Variable Data (`{selected_variable}`)**")
-        st.caption("15-sheet Excel workbook: IV/AUC/Gini trends, segment totals, ODR matrix, account share, cut-offs, chi-square tests, consecutive ODR ratios, and crossovers.")
+        st.caption("16-sheet Excel workbook: IV/AUC/Gini trends, segment totals, ODR matrix, account share, HHI concentration, cut-offs, chi-square tests, consecutive ODR ratios, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
@@ -3689,7 +3900,7 @@ with exp2:
 with exp3:
     with st.container(border=True):
         st.markdown(f"**Plots, Deck & Findings (`{selected_variable}`)**")
-        st.caption("Generates an executive PowerPoint deck (.pptx), interactive HTML report, and ZIP bundle with all high-res PNG plots and governance findings.")
+        st.caption("Generates an executive PowerPoint deck (.pptx), interactive HTML report, and ZIP bundle with all 14 high-res PNG plots, deck, and governance findings.")
 
         bundle_sig = (
             config_key,
@@ -3714,7 +3925,9 @@ with exp3:
                     overall_chi2=overall,
                     snap_tests=selected_snapshot_tests,
                     cross_df=selected_cross,
-                    ratio_summary_df=ratio_summary_df
+                    ratio_summary_df=ratio_summary_df,
+                    hhi_df=hhi_df,
+                    overall_hhi=overall_hhi
                 )
                 export_figs = build_export_figures(
                     variable=selected_variable,
@@ -3728,7 +3941,8 @@ with exp3:
                     snap_tests=selected_snapshot_tests,
                     box_data=box_data,
                     ratio_df=ratio_df,
-                    ratio_summary_df=ratio_summary_df
+                    ratio_summary_df=ratio_summary_df,
+                    hhi_df=hhi_df
                 )
                 findings_md = build_findings_markdown(selected_variable, overview_dict, exec_findings)
                 report_tables = {
@@ -3736,13 +3950,14 @@ with exp3:
                     "Snapshot IV / AUC / Gini": selected_summary,
                     "Chi-Square Heterogeneity by Snapshot": selected_snapshot_tests,
                     "Consecutive Segment ODR Ratio Summary": ratio_summary_df,
+                    "Population Concentration (HHI & Normalized HHI)": (
+                        hhi_df[["snapshot", "segments", "population", "hhi", "hhi_10000", "normalized_hhi"]]
+                        if not hhi_df.empty else pd.DataFrame()
+                    ),
                     "Rank-Order Crossover Alerts": selected_cross
                 }
                 html_report = build_html_report(
                     selected_variable, overview_dict, exec_findings, export_figs, report_tables
-                )
-                zip_bytes, png_count, png_error = build_visual_export_bundle(
-                    selected_variable, html_report, findings_md, export_figs, selected_output.getvalue()
                 )
 
                 pptx_bytes, pptx_charts, pptx_error = None, 0, None
@@ -3754,10 +3969,20 @@ with exp3:
                         figures=export_figs,
                         segment_summary=selected_segment_summary,
                         mapping_df=selected_mapping,
-                        ratio_summary_df=ratio_summary_df
+                        ratio_summary_df=ratio_summary_df,
+                        hhi_df=hhi_df
                     )
                 except Exception as exc:
                     pptx_error = str(exc)
+
+                zip_bytes, png_count, png_error = build_visual_export_bundle(
+                    selected_variable,
+                    html_report,
+                    findings_md,
+                    export_figs,
+                    selected_output.getvalue(),
+                    pptx_bytes=pptx_bytes
+                )
 
                 st.session_state["visual_export_cache"] = {
                     "sig": bundle_sig,
@@ -3795,16 +4020,16 @@ with exp3:
                 use_container_width=True
             )
             st.download_button(
-                "Download All Plots, PNGs & Findings (.zip)",
+                "Download All Plots, Deck, PNGs & Findings (.zip)",
                 data=cached_bundle["zip"],
-                file_name=f"{safe_name}_plots_images_findings.zip",
+                file_name=f"{safe_name}_plots_deck_findings.zip",
                 mime="application/zip",
                 use_container_width=True
             )
             if cached_bundle["png_count"] > 0:
                 st.success(f"Bundled {cached_bundle['png_count']}/{cached_bundle['total_figs']} high-res PNG images.")
             else:
-                st.info("Install `kaleido` (`pip install -U kaleido`) to embed static PNG charts in the deck and ZIP.")
+                st.info("Install `kaleido==0.2.1` (`pip install kaleido==0.2.1`) to embed static PNG charts in the deck and ZIP.")
 
 # Optional live preview of generated findings right below the export cards
 cached_bundle = st.session_state.get("visual_export_cache")
