@@ -553,7 +553,6 @@ def compute_consecutive_segment_ratios(detail_for_variable):
         mean_a = float(piv[seg_a].dropna().mean()) if not piv[seg_a].dropna().empty else 0.0
         mean_b = float(piv[seg_b].dropna().mean()) if not piv[seg_b].dropna().empty else 0.0
 
-        # Orient ratio as Higher-ODR / Lower-ODR (e.g., S1/S2 if S1 > S2, else S2/S1)
         if mean_a >= mean_b:
             num_seg, den_seg = seg_a, seg_b
         else:
@@ -1146,6 +1145,43 @@ def build_auc_gini_figure(df_series, title_text, height=370):
     fig.update_xaxes(title_text="Snapshot")
     fig.update_yaxes(title_text="ROC-AUC", range=[0.45, 1.02], secondary_y=False, gridcolor="#F1F5F9")
     fig.update_yaxes(title_text="Gini Coefficient", range=[-0.10, 1.04], secondary_y=True, showgrid=False)
+    styled_plot(fig, height)
+
+
+def build_iv_gini_figure(df_series, title_text, height=380):
+    """Build dual-axis time-series chart of Information Value (IV) and Gini across snapshots."""
+    plot_df = df_series.sort_values("snapshot", key=lambda col: col.astype(str)).copy()
+    plot_df["snapshot_label"] = plot_df["snapshot"].astype(str)
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["iv"],
+            mode="lines+markers",
+            name="Information Value (IV)",
+            line=dict(color="#1D4ED8", width=2.6),
+            marker=dict(size=7, color="#1D4ED8"),
+            hovertemplate="Snapshot: %{x}<br>IV: %{y:.4f}<extra></extra>"
+        ),
+        secondary_y=False
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["gini"],
+            mode="lines+markers",
+            name="Gini Coefficient",
+            line=dict(color="#0D9488", width=2.6, dash="dash"),
+            marker=dict(size=7, symbol="diamond", color="#0D9488"),
+            hovertemplate="Snapshot: %{x}<br>Gini: %{y:.4f}<extra></extra>"
+        ),
+        secondary_y=True
+    )
+    fig.update_layout(title=title_text)
+    fig.update_xaxes(title_text="Snapshot")
+    fig.update_yaxes(title_text="Information Value (IV)", rangemode="tozero", secondary_y=False, gridcolor="#F1F5F9")
+    fig.update_yaxes(title_text="Gini Coefficient", range=[-0.05, 1.05], secondary_y=True, showgrid=False)
     styled_plot(fig, height)
 
 
@@ -2284,6 +2320,37 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                     "odr_ratio": "{:.2f}x",
                     "odr_diff_pp": "{:+.2f} pp"
                 }),
+                hide_index=True,
+                use_container_width=True
+            )
+
+    st.divider()
+    st.markdown("### 5. Discriminatory power validation · IV & Gini over time")
+    st.caption("Tracks Information Value (IV) and Gini coefficient ($2 \\times \\text{AUC} - 1$) across snapshots to confirm sustained predictive power and rank-order discrimination.")
+    if manual_summary.empty or "iv" not in manual_summary.columns or "gini" not in manual_summary.columns:
+        st.info("IV and Gini time-series data are unavailable for this variable.")
+    else:
+        iv_series = manual_summary["iv"].dropna()
+        gini_series = manual_summary["gini"].dropna()
+
+        m_iv1, m_iv2, m_g1, m_g2 = st.columns(4)
+        m_iv1.metric("Mean IV", f"{iv_series.mean():.4f}" if not iv_series.empty else "—")
+        m_iv2.metric("IV Range (Min – Max)", f"{iv_series.min():.3f} – {iv_series.max():.3f}" if not iv_series.empty else "—")
+        m_g1.metric("Mean Gini", f"{gini_series.mean():.4f}" if not gini_series.empty else "—")
+        m_g2.metric("Gini Std Dev", f"{gini_series.std(ddof=1):.4f}" if len(gini_series) > 1 else "0.0000")
+
+        build_iv_gini_figure(
+            manual_summary,
+            title_text=f"Information Value (IV) & Gini coefficient over time · {test_variable}",
+            height=390
+        )
+
+        with st.expander("View snapshot-level IV, ROC-AUC & Gini table"):
+            val_disc_cols = [c for c in ["snapshot", "iv", "auc", "gini", "population", "segments"] if c in manual_summary.columns]
+            st.dataframe(
+                manual_summary[val_disc_cols].sort_values("snapshot").style.format(
+                    {"iv": "{:.4f}", "auc": "{:.4f}", "gini": "{:.4f}"}
+                ),
                 hide_index=True,
                 use_container_width=True
             )
