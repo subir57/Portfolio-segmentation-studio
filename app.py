@@ -292,42 +292,116 @@ def classify_columns(df, target_col, snapshot_col, manual_overrides=None):
 
 
 def process_variable(df, variable, kind, target_col, snapshot_col, n_segments, min_leaf, default_value):
+    """
+    Fit ONE CART decision tree across ALL selected snapshots at once to obtain a single
+    set of cut-offs / category groups, producing ONE global IV, AUC, and Gini for the
+    leaderboard, and then evaluate those unified cuts across each snapshot for monitoring.
+    """
+    pooled = df[df[snapshot_col].notna() & df[target_col].notna()].copy()
+    if pooled.empty:
+        return None, [], [], []
+
+    pooled["__bad"] = (pooled[target_col] == default_value).astype(int)
+    nonmissing_all = pooled[pooled[variable].notna()].copy()
+    if nonmissing_all.empty:
+        return None, [], [], []
+
+    min_n = max(int(min_leaf), 2)
+    cuts = []
+    cat_map = {}
+
+    if kind == "continuous":
+        vals_all = pd.to_numeric(nonmissing_all[variable], errors="coerce")
+        valid_mask = vals_all.notna()
+        nonmissing_all = nonmissing_all.loc[valid_mask].copy()
+        vals_all = vals_all.loc[valid_mask].astype(float)
+        if len(nonmissing_all) < 2 * min_n or vals_all.nunique() < 2:
+            return None, [], [], []
+
+        labels_all, cuts, _ = recursive_numeric_bins(
+            vals_all.to_numpy(), nonmissing_all["__bad"].to_numpy(), n_segments, min_n
+        )
+        nonmissing_all["__segment"] = labels_all
+    else:
+        nonmissing_all[variable] = nonmissing_all[variable].astype(str)
+        if nonmissing_all[variable].nunique() < 2 or len(nonmissing_all) < 2 * min_n:
+            return None, [], [], []
+
+        labels_all, cat_map, _ = recursive_category_bins(
+            nonmissing_all[variable].to_numpy(), nonmissing_all["__bad"].to_numpy(), n_segments, min_n
+        )
+        nonmissing_all["__segment"] = labels_all
+
+    # Compute ONE pooled global IV, AUC, and Gini across all snapshots combined
+    missing_all = pooled[pooled[variable].isna()].copy()
+    if len(missing_all):
+        missing_all["__segment"] = "Missing"
+        combined_all = pd.concat([nonmissing_all, missing_all], ignore_index=True)
+    else:
+        combined_all = nonmissing_all
+
+    global_iv, _ = iv_from_bins(combined_all, "__segment")
+    g_counts, g_bads = [], []
+    for _, g in combined_all.groupby("__segment", dropna=False):
+        g_counts.append(len(g))
+        g_bads.append(int(g["__bad"].sum()))
+    global_auc, global_gini = auc_gini_from_counts(g_counts, g_bads)
+
+    snapshots = sorted(pooled[snapshot_col].dropna().unique(), key=lambda z: str(z))
+    global_row = {
+        "variable": variable,
+        "type": kind,
+        "iv": global_iv,
+        "auc": global_auc,
+        "gini": global_gini,
+        "segments": int(combined_all["__segment"].nunique()),
+        "snapshots_processed": len(snapshots),
+        "population": int(len(combined_all)),
+        "defaults": int(combined_all["__bad"].sum())
+    }
+
     rows, detail_rows, mapping_rows = [], [], []
-    snapshots = sorted(df[snapshot_col].dropna().unique(), key=lambda z: str(z))
+    edges = [-np.inf] + list(cuts) + [np.inf]
+    bin_labels = [f"S{i}" for i in range(1, len(edges))]
+
     for snap in snapshots:
-        part = df[df[snapshot_col] == snap].copy()
-        part["__bad"] = (part[target_col] == default_value).astype(int)
+        part = pooled[pooled[snapshot_col] == snap].copy()
         nonmissing = part[part[variable].notna()].copy()
-        if nonmissing.empty:
-            continue
-        min_n = max(int(min_leaf), 2)
+
         if kind == "continuous":
             vals = pd.to_numeric(nonmissing[variable], errors="coerce")
             valid = vals.notna()
             nonmissing = nonmissing.loc[valid].copy()
             vals = vals.loc[valid].astype(float)
-            if len(nonmissing) < 2 * min_n or vals.nunique() < 2:
-                continue
-            labels, cuts, actual_k = recursive_numeric_bins(vals.to_numpy(), nonmissing["__bad"].to_numpy(), n_segments, min_n)
-            nonmissing["__segment"] = labels
+            if not nonmissing.empty:
+                nonmissing["__segment"] = pd.cut(
+                    vals, bins=edges, labels=bin_labels, include_lowest=True
+                ).astype(str)
             for i, cut in enumerate(cuts, start=1):
-                mapping_rows.append({"variable": variable, "snapshot": snap, "segment": f"S{i}|S{i+1}", "cutoff": cut})
+                mapping_rows.append({
+                    "variable": variable, "snapshot": snap,
+                    "segment": f"S{i}|S{i+1}", "cutoff": cut
+                })
         else:
-            nonmissing[variable] = nonmissing[variable].astype(str)
-            if nonmissing[variable].nunique() < 2 or len(nonmissing) < 2 * min_n:
-                continue
-            labels, cat_map, actual_k = recursive_category_bins(
-                nonmissing[variable].to_numpy(), nonmissing["__bad"].to_numpy(), n_segments, min_n
-            )
-            nonmissing["__segment"] = labels
+            if not nonmissing.empty:
+                nonmissing[variable] = nonmissing[variable].astype(str)
+                nonmissing["__segment"] = nonmissing[variable].map(cat_map).fillna("S1")
             for cat, seg in cat_map.items():
-                mapping_rows.append({"variable": variable, "snapshot": snap, "category": cat, "segment": seg})
+                mapping_rows.append({
+                    "variable": variable, "snapshot": snap,
+                    "category": cat, "segment": seg
+                })
+
         missing = part[part[variable].isna()].copy()
         if len(missing):
             missing["__segment"] = "Missing"
-            combined = pd.concat([nonmissing, missing], ignore_index=True)
+            combined = pd.concat([nonmissing, missing], ignore_index=True) if not nonmissing.empty else missing
         else:
             combined = nonmissing
+
+        if combined.empty:
+            continue
+
         iv, iv_table = iv_from_bins(combined, "__segment")
         total_n = len(combined)
         total_bad = int(combined["__bad"].sum())
@@ -353,7 +427,8 @@ def process_variable(df, variable, kind, target_col, snapshot_col, n_segments, m
             "segments": int(combined["__segment"].nunique()),
             "population": total_n, "defaults": total_bad
         })
-    return rows, detail_rows, mapping_rows
+
+    return global_row, rows, detail_rows, mapping_rows
 
 
 def apply_manual_snapshot_segmentation(df, variable, kind, target_col, snapshot_col,
@@ -439,33 +514,36 @@ def apply_manual_snapshot_segmentation(df, variable, kind, target_col, snapshot_
     return summary_row, detail_rows, mapping_rows
 
 
-def extract_reference_rules(mapping_df, variable, kind, ref_snapshot, all_categories=None):
-    """Extract numeric cut-offs or category assignments from a single reference snapshot."""
-    if mapping_df.empty:
-        raise ValueError("No auto-fitted mapping rules are available to freeze.")
-    sub_map = mapping_df[(mapping_df["variable"] == variable) & (mapping_df["snapshot"] == ref_snapshot)].copy()
-    if sub_map.empty:
-        raise ValueError(f"No auto-fitted rules found for reference snapshot '{ref_snapshot}'.")
+def fit_single_snapshot_rules(df, variable, kind, target_col, snapshot_col, ref_snapshot,
+                              n_segments, min_leaf, default_value, all_categories=None):
+    """Fit a CART tree exclusively on one baseline snapshot and extract its cut-offs / category groups."""
+    part = df[(df[snapshot_col] == ref_snapshot) & df[target_col].notna()].copy()
+    if part.empty:
+        raise ValueError(f"No records found for reference snapshot '{ref_snapshot}'.")
+    part["__bad"] = (part[target_col] == default_value).astype(int)
+    nonmissing = part[part[variable].notna()].copy()
+    min_n = max(int(min_leaf), 2)
 
     if kind == "continuous":
-        if "cutoff" not in sub_map.columns:
-            raise ValueError("No numeric cut-offs found for this variable.")
-        cuts = sorted(pd.to_numeric(sub_map["cutoff"], errors="coerce").dropna().unique().tolist())
+        vals = pd.to_numeric(nonmissing[variable], errors="coerce")
+        valid = vals.notna()
+        nonmissing = nonmissing.loc[valid].copy()
+        vals = vals.loc[valid].astype(float)
+        if len(nonmissing) < 2 * min_n or vals.nunique() < 2:
+            raise ValueError(f"Insufficient numeric observations in '{ref_snapshot}' to fit CART splits.")
+        _, cuts, _ = recursive_numeric_bins(vals.to_numpy(), nonmissing["__bad"].to_numpy(), n_segments, min_n)
         return cuts, None, []
     else:
-        if "category" not in sub_map.columns:
-            raise ValueError("No category mappings found for this variable.")
-        valid_rows = sub_map[sub_map["category"].notna() & (sub_map["category"] != "<Missing values>")]
-        cat_map = dict(zip(valid_rows["category"].astype(str), valid_rows["segment"].astype(str)))
+        nonmissing[variable] = nonmissing[variable].astype(str)
+        if nonmissing[variable].nunique() < 2 or len(nonmissing) < 2 * min_n:
+            raise ValueError(f"Insufficient categorical observations in '{ref_snapshot}' to fit CART splits.")
+        _, cat_map, _ = recursive_category_bins(
+            nonmissing[variable].to_numpy(), nonmissing["__bad"].to_numpy(), n_segments, min_n
+        )
         all_cats = sorted(set(str(c) for c in (all_categories or [])).union(cat_map.keys()))
         unseen_cats = [c for c in all_cats if c not in cat_map]
         default_seg = sorted(cat_map.values())[0] if cat_map else "S1"
-        rows = []
-        for cat in all_cats:
-            rows.append({
-                "category": cat,
-                "segment": cat_map.get(cat, default_seg)
-            })
+        rows = [{"category": cat, "segment": cat_map.get(cat, default_seg)} for cat in all_cats]
         return None, pd.DataFrame(rows), unseen_cats
 
 
@@ -1191,10 +1269,10 @@ st.markdown("""
 <div class="hero">
   <div class="hero-top">
     <div class="eyebrow"><span class="eyebrow-dot"></span>Credit Risk Model Governance &amp; Analytics</div>
-    <div class="hero-chip">CART · WoE / IV · AUC &amp; Gini · χ² Heterogeneity</div>
+    <div class="hero-chip">Pooled CART · WoE / IV · AUC &amp; Gini · χ² Heterogeneity</div>
   </div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Discover risk-differentiating candidate splits, audit Information Value, AUC &amp; Gini stability, freeze reference-snapshot boundaries or apply expert overrides, and validate cohort heterogeneity across observation snapshots.</p>
+  <p>Fit pooled decision-tree splits across all selected snapshots to obtain unified IV, AUC &amp; Gini rankings, apply expert overrides or single-snapshot refits, and validate cohort heterogeneity over time.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1213,10 +1291,10 @@ with st.sidebar:
         type=SUPPORTED_FORMATS,
         help="CSV, Excel, SAS7BDAT, SAS XPORT, Parquet, Feather, Stata, SPSS, JSON, Pickle or RDS."
     )
-    st.markdown("#### 02 / Tree Binning Constraints")
+    st.markdown("#### 02 / Pooled Tree Constraints")
     n_segments = st.number_input("Maximum non-missing segments", min_value=2, max_value=12, value=4)
-    min_leaf = st.number_input("Minimum accounts per leaf", min_value=10, max_value=1000000, value=100, step=10)
-    st.caption("Null observations are automatically isolated into an additional 'Missing' segment.")
+    min_leaf = st.number_input("Minimum pooled accounts per leaf", min_value=10, max_value=1000000, value=100, step=10)
+    st.caption("CART fits once across all selected snapshots combined; nulls form an additional 'Missing' segment.")
     st.markdown("#### 03 / Display Preferences")
     show_heatmap = st.toggle("Show ODR risk heatmap", value=True)
     show_population = True
@@ -1249,18 +1327,18 @@ if uploaded is None:
         </div>
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 02</div>
-          <div class="onboarding-step-title">Recursive Gini Partitioning</div>
-          <div class="onboarding-step-desc">Fit optimal leaf-constrained splits per snapshot and rank predictors by IV, AUC, and Gini.</div>
+          <div class="onboarding-step-title">Pooled CART Partitioning</div>
+          <div class="onboarding-step-desc">Fit one optimal tree across all selected snapshots at once to derive a single global IV, AUC, and Gini per variable.</div>
         </div>
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 03</div>
-          <div class="onboarding-step-title">Reference Freeze &amp; Overrides</div>
-          <div class="onboarding-step-desc">Lock a baseline snapshot's CART thresholds across all snapshots or impose custom cut-offs.</div>
+          <div class="onboarding-step-title">Overrides &amp; Baseline Refit</div>
+          <div class="onboarding-step-desc">Customize numeric thresholds / category groups or refit splits on a single development snapshot.</div>
         </div>
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² default-rate heterogeneity, track consecutive segment ODR ratios, and export workbooks.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks.</div>
         </div>
       </div>
     </div>
@@ -1413,11 +1491,11 @@ with st.container(border=True):
             options=snapshot_values,
             default=snapshot_values,
             format_func=str,
-            help="Useful for focusing on a particular observation window."
+            help="All selected snapshots are pooled together to fit one unified CART decision tree per variable."
         )
 
 st.markdown(" ")
-run = st.button("Run segmentation analysis", type="primary", use_container_width=True)
+run = st.button("Run pooled segmentation analysis", type="primary", use_container_width=True)
 config_key = (
     uploaded.name, uploaded.size, target_col, snapshot_col, str(default_value),
     int(n_segments), int(min_leaf), tuple(sorted(overrides.items())),
@@ -1432,16 +1510,18 @@ if run:
     if not selected_snapshots:
         st.warning("Select at least one snapshot.")
         st.stop()
-    summaries, details, mappings, errors = [], [], [], []
-    with st.spinner("Optimising segments across portfolio snapshots..."):
-        bar = st.progress(0, text="Preparing segmentation...")
+    global_rows, summaries, details, mappings, errors = [], [], [], [], []
+    with st.spinner("Fitting pooled CART splits across all selected snapshots..."):
+        bar = st.progress(0, text="Preparing pooled segmentation...")
         scoped_data = data[data[snapshot_col].isin(selected_snapshots)].copy()
         for i, var in enumerate(usable):
             try:
-                s, d, m = process_variable(
+                g_row, s, d, m = process_variable(
                     scoped_data, var, overrides[var], target_col, snapshot_col,
                     int(n_segments), int(min_leaf), default_value
                 )
+                if g_row is not None:
+                    global_rows.append(g_row)
                 summaries.extend(s)
                 details.extend(d)
                 mappings.extend(m)
@@ -1454,17 +1534,17 @@ if run:
             for error in errors:
                 st.warning(error)
     summary = pd.DataFrame(summaries)
-    if summary.empty:
-        st.error("No eligible segments were created. Try reducing the minimum accounts per leaf.")
+    if summary.empty or not global_rows:
+        st.error("No eligible segments were created. Try reducing the minimum pooled accounts per leaf.")
         st.stop()
     detail = pd.DataFrame(details)
     mapping = pd.DataFrame(mappings)
 
-    ranking = summary.groupby(["variable", "type"], as_index=False).agg(
-        mean_iv=("iv", "mean"), min_iv=("iv", "min"), max_iv=("iv", "max"),
-        mean_auc=("auc", "mean"), mean_gini=("gini", "mean"),
-        snapshots_processed=("snapshot", "nunique"), average_segments=("segments", "mean")
-    ).sort_values("mean_iv", ascending=False).reset_index(drop=True)
+    ranking = (
+        pd.DataFrame(global_rows)
+        .sort_values("iv", ascending=False)
+        .reset_index(drop=True)
+    )
     ranking.insert(0, "rank", range(1, len(ranking) + 1))
     st.session_state["results"] = {
         "summary": summary, "detail": detail, "mapping": mapping,
@@ -1474,10 +1554,10 @@ if run:
     st.rerun()
 
 if "results" not in st.session_state:
-    st.info("Configure your target, snapshot, and candidate variables above, then click **Run segmentation analysis**.")
+    st.info("Configure your target, snapshot, and candidate variables above, then click **Run pooled segmentation analysis**.")
     st.stop()
 if st.session_state["results"]["config"] != config_key:
-    st.warning("Configuration parameters have changed since the last run. Click **Run segmentation analysis** to refresh results.")
+    st.warning("Configuration parameters have changed since the last run. Click **Run pooled segmentation analysis** to refresh results.")
     st.stop()
 
 # --------------------------- 03. Segmentation Intelligence ---------------------------
@@ -1485,7 +1565,7 @@ if st.session_state["results"]["config"] != config_key:
 res = st.session_state["results"]
 summary, detail, mapping, ranking = res["summary"], res["detail"], res["mapping"], res["ranking"]
 st.divider()
-section("03 · Segmentation intelligence", "Use the left-hand sidebar menu to switch between Leaderboard, Segment Explorer & Overrides, Monitoring, and Statistical Validation.")
+section("03 · Segmentation intelligence", "CART splits are fitted across all selected snapshots combined to yield a single IV, AUC, and Gini per variable.")
 
 with st.expander("Global result filters & active variable focus", expanded=True):
     f1, f2, f3 = st.columns([2, 2, 2])
@@ -1516,10 +1596,10 @@ with st.expander("Global result filters & active variable focus", expanded=True)
             options=filtered_ranking["variable"].tolist(),
             index=0,
             key="analysis_variable",
-            help="Controls all variable-specific diagnostics, reference-snapshot freezes, manual overrides, statistical tests, and single-variable exports."
+            help="Controls all variable-specific diagnostics, baseline-snapshot refits, manual overrides, statistical tests, and single-variable exports."
         )
 
-# Resolve active downstream state (frozen/manual override if applied, else auto CART)
+# Resolve active downstream state (custom/refit override if applied, else Pooled CART)
 active_manual = st.session_state.get("manual_results_by_variable", {}).get(analysis_variable)
 if active_manual:
     downstream_summary = active_manual["summary"]
@@ -1530,27 +1610,42 @@ else:
     downstream_detail = detail
     downstream_mapping = mapping
 
-# Top KPI Summary Row
-top_var_row = filtered_ranking.sort_values("mean_iv", ascending=False).iloc[0]
+# Compute single pooled IV, AUC, and Gini for the active variable under the active rule
 active_var_row = filtered_ranking[filtered_ranking["variable"] == analysis_variable].iloc[0]
-active_var_downstream_sum = downstream_summary[downstream_summary["variable"] == analysis_variable]
-active_mean_iv = float(active_var_downstream_sum["iv"].mean()) if not active_var_downstream_sum.empty else active_var_row["mean_iv"]
-active_mean_auc = float(active_var_downstream_sum["auc"].mean()) if "auc" in active_var_downstream_sum.columns and not active_var_downstream_sum.empty else np.nan
-active_mean_gini = float(active_var_downstream_sum["gini"].mean()) if "gini" in active_var_downstream_sum.columns and not active_var_downstream_sum.empty else np.nan
+active_var_detail_all = downstream_detail[downstream_detail["variable"] == analysis_variable]
+if active_manual and not active_var_detail_all.empty:
+    pooled_seg_agg = (
+        active_var_detail_all.groupby("segment", dropna=False)
+        .agg(count=("count", "sum"), defaults=("defaults", "sum"))
+        .reset_index()
+    )
+    pooled_seg_agg["__bad"] = pooled_seg_agg["defaults"]
+    # Exact pooled IV from aggregated counts/defaults
+    n_good_tot = float((pooled_seg_agg["count"] - pooled_seg_agg["defaults"]).sum())
+    n_bad_tot = float(pooled_seg_agg["defaults"].sum())
+    k_bins = max(len(pooled_seg_agg), 1)
+    dg = ((pooled_seg_agg["count"] - pooled_seg_agg["defaults"]) + 0.5) / (n_good_tot + 0.5 * k_bins)
+    db = (pooled_seg_agg["defaults"] + 0.5) / (n_bad_tot + 0.5 * k_bins)
+    active_iv = float(((dg - db) * np.log(dg / db)).sum())
+    active_auc, active_gini = auc_gini_from_counts(pooled_seg_agg["count"], pooled_seg_agg["defaults"])
+else:
+    active_iv = float(active_var_row["iv"])
+    active_auc = float(active_var_row["auc"]) if pd.notna(active_var_row["auc"]) else np.nan
+    active_gini = float(active_var_row["gini"]) if pd.notna(active_var_row["gini"]) else np.nan
 
-iv_label, iv_badge_cls = iv_strength_badge(active_mean_iv)
+iv_label, iv_badge_cls = iv_strength_badge(active_iv)
 if active_manual:
     source_label = active_manual.get("source_label", "Manual Rule Active")
     mode_badge = f'<span class="risk-badge badge-amber">{html.escape(source_label)}</span>'
 else:
-    mode_badge = '<span class="risk-badge badge-neutral">Auto CART Splits</span>'
+    mode_badge = '<span class="risk-badge badge-teal">Pooled CART Cuts (All Snapshots)</span>'
 
 a, b, c, d, e = st.columns(5)
 a.metric("Variables in view", len(filtered_ranking))
 b.metric("Snapshots in view", filtered_summary["snapshot"].nunique())
-c.metric("Active Mean IV", f"{active_mean_iv:.3f}")
-d.metric("Active Mean AUC", f"{active_mean_auc:.3f}" if pd.notna(active_mean_auc) else "—")
-e.metric("Active Mean Gini", f"{active_mean_gini:.3f}" if pd.notna(active_mean_gini) else "—")
+c.metric("Pooled IV", f"{active_iv:.3f}")
+d.metric("Pooled ROC-AUC", f"{active_auc:.3f}" if pd.notna(active_auc) else "—")
+e.metric("Pooled Gini", f"{active_gini:.3f}" if pd.notna(active_gini) else "—")
 
 st.markdown(f"""
 <div class="context-ribbon">
@@ -1560,7 +1655,7 @@ st.markdown(f"""
     ({html.escape(str(active_var_row['type']))})
   </div>
   <div>
-    <span class="risk-badge {iv_badge_cls}">Mean IV: {active_mean_iv:.3f} · {iv_label}</span>
+    <span class="risk-badge {iv_badge_cls}">Pooled IV: {active_iv:.3f} · {iv_label}</span>
     &nbsp;{mode_badge}
   </div>
 </div>
@@ -1604,56 +1699,56 @@ ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(test_detail)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
-    st.markdown("### Variable predictive power leaderboard")
+    st.markdown("### Variable predictive power leaderboard (Pooled across all snapshots)")
+    st.caption("Each variable's decision tree is fitted once using all selected snapshots combined, yielding a single IV, ROC-AUC, and Gini.")
     rank_metric = st.radio(
         "Rank variables by",
-        ["Average IV", "Minimum IV", "Maximum IV", "Average AUC", "Average Gini"],
+        ["Information Value (IV)", "ROC-AUC", "Gini"],
         horizontal=True
     )
     rank_col = {
-        "Average IV": "mean_iv",
-        "Minimum IV": "min_iv",
-        "Maximum IV": "max_iv",
-        "Average AUC": "mean_auc",
-        "Average Gini": "mean_gini"
+        "Information Value (IV)": "iv",
+        "ROC-AUC": "auc",
+        "Gini": "gini"
     }[rank_metric]
     rank_view = filtered_ranking.sort_values(rank_col, ascending=True)
     fig = px.bar(
         rank_view, x=rank_col, y="variable", color="type", orientation="h",
         color_discrete_map={"continuous": "#1D4ED8", "categorical": "#0D9488"},
         labels={rank_col: rank_metric, "variable": ""},
-        title=f"{rank_metric} across processed snapshots"
+        title=f"Pooled {rank_metric} by variable (All snapshots combined)"
     )
-    if rank_col == "mean_auc":
+    if rank_col == "auc":
         fig.update_xaxes(range=[0.45, 1.0])
     styled_plot(fig, max(350, 56 * len(rank_view) + 100))
 
     display_ranking = filtered_ranking.sort_values(rank_col, ascending=False).copy()
-    display_ranking["predictive_power"] = display_ranking["mean_iv"].apply(lambda x: iv_strength_badge(x)[0])
+    display_ranking["rank"] = range(1, len(display_ranking) + 1)
+    display_ranking["predictive_power"] = display_ranking["iv"].apply(lambda x: iv_strength_badge(x)[0])
     st.dataframe(
-        display_ranking,
+        display_ranking[["rank", "variable", "type", "iv", "auc", "gini", "segments", "snapshots_processed", "population", "defaults", "predictive_power"]],
         hide_index=True,
         use_container_width=True,
         column_config={
             "rank": st.column_config.NumberColumn("Rank", format="%d"),
             "variable": st.column_config.TextColumn("Variable"),
             "type": st.column_config.TextColumn("Type"),
-            "mean_iv": st.column_config.ProgressColumn(
-                "Mean IV", format="%.3f", min_value=0.0,
-                max_value=max(float(display_ranking["mean_iv"].max()), 0.5)
+            "iv": st.column_config.ProgressColumn(
+                "IV", format="%.4f", min_value=0.0,
+                max_value=max(float(display_ranking["iv"].max()), 0.5)
             ),
-            "min_iv": st.column_config.NumberColumn("Min IV", format="%.3f"),
-            "max_iv": st.column_config.NumberColumn("Max IV", format="%.3f"),
-            "mean_auc": st.column_config.NumberColumn("Mean AUC", format="%.3f"),
-            "mean_gini": st.column_config.NumberColumn("Mean Gini", format="%.3f"),
+            "auc": st.column_config.NumberColumn("ROC-AUC", format="%.4f"),
+            "gini": st.column_config.NumberColumn("Gini", format="%.4f"),
+            "segments": st.column_config.NumberColumn("Segments", format="%d"),
             "snapshots_processed": st.column_config.NumberColumn("Snapshots", format="%d"),
-            "average_segments": st.column_config.NumberColumn("Avg Segments", format="%.1f"),
+            "population": st.column_config.NumberColumn("Observations", format="%d"),
+            "defaults": st.column_config.NumberColumn("Defaults", format="%d"),
             "predictive_power": st.column_config.TextColumn("IV Band")
         }
     )
 
     st.divider()
-    st.markdown(f"### Information Value, AUC & Gini trajectory · `{analysis_variable}`")
+    st.markdown(f"### Snapshot-by-snapshot performance of pooled cuts · `{analysis_variable}`")
     iv_view = filtered_summary[filtered_summary["variable"] == analysis_variable].copy()
     iv_view = iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
 
@@ -1702,7 +1797,7 @@ if active_view == ANALYTICAL_VIEWS[0]:
         totals = totals.sort_values("overall_odr", ascending=False)
         totals.insert(0, "overall_risk_rank", range(1, len(totals) + 1))
         st.markdown("**1. Pooled segment totals across selected snapshots**")
-        st.caption("Counts are summed across snapshots (account-snapshot observations, not distinct accounts).")
+        st.caption("Counts are summed across snapshots using the unified pooled CART segment boundaries.")
         st.dataframe(
             totals[["overall_risk_rank", "segment", "total_count", "total_defaults", "overall_odr", "share_of_observations"]]
             .style.format({"overall_odr": "{:.2%}", "share_of_observations": "{:.2%}"}),
@@ -1737,37 +1832,37 @@ if active_view == ANALYTICAL_VIEWS[0]:
         else:
             st.info("At least two snapshots are needed to assess ranking consistency.")
 
-        st.markdown("**3. Snapshot-wise ODR trajectory (auto-fitted segments)**")
+        st.markdown("**3. Snapshot-wise ODR trajectory (Pooled CART segments)**")
         odr_plot = segment_data.copy()
         odr_plot["snapshot_label"] = odr_plot["snapshot"].astype(str)
         odr_plot["odr_pct"] = odr_plot["odr"] * 100
         odr_fig = px.line(
             odr_plot, x="snapshot_label", y="odr_pct", color="segment", markers=True,
             labels={"snapshot_label": "Snapshot", "odr_pct": "ODR (%)", "segment": "Segment"},
-            title=f"Auto-fitted segment ODR across snapshots · {analysis_variable}"
+            title=f"Segment ODR across snapshots · {analysis_variable}"
         )
         styled_plot(odr_fig, 440)
 
 # ==================== VIEW 2: SEGMENT EXPLORER & OVERRIDES ====================
 elif active_view == ANALYTICAL_VIEWS[1]:
     variable = analysis_variable
-    sub = summary[summary["variable"] == variable].copy()
-    variable_detail = detail[detail["variable"] == variable].copy()
+    sub = downstream_summary[downstream_summary["variable"] == variable].copy()
+    variable_detail = downstream_detail[downstream_detail["variable"] == variable].copy()
     snapshots = sorted(sub["snapshot"].unique(), key=str)
 
     total_observations = int(sub["population"].sum())
     total_defaults = int(sub["defaults"].sum()) if "defaults" in sub.columns else int(variable_detail["defaults"].sum())
     overall_odr = total_defaults / total_observations if total_observations else np.nan
-    mean_snapshot_iv = float(np.average(sub["iv"], weights=sub["population"])) if total_observations else np.nan
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Pop-weighted mean IV", f"{mean_snapshot_iv:.4f}" if pd.notna(mean_snapshot_iv) else "—")
-    c2.metric("Total observations", f"{total_observations:,}")
-    c3.metric("Total defaults", f"{total_defaults:,}")
-    c4.metric("Pooled ODR", f"{overall_odr:.2%}" if pd.notna(overall_odr) else "—")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Pooled IV", f"{active_iv:.4f}" if pd.notna(active_iv) else "—")
+    c2.metric("Pooled Gini", f"{active_gini:.4f}" if pd.notna(active_gini) else "—")
+    c3.metric("Total observations", f"{total_observations:,}")
+    c4.metric("Total defaults", f"{total_defaults:,}")
+    c5.metric("Pooled ODR", f"{overall_odr:.2%}" if pd.notna(overall_odr) else "—")
 
     if not active_manual:
-        st.warning("Auto-fitted segments are estimated independently per snapshot. Use **Reference-Snapshot Freeze** or **Manual Overrides** below to lock uniform boundaries across time.")
+        st.info("Currently displaying **Pooled CART Cuts** fitted across all selected snapshots combined. These boundaries are already uniform across every snapshot.")
 
     overall_seg = (
         variable_detail.groupby("segment", dropna=False)
@@ -1807,11 +1902,12 @@ elif active_view == ANALYTICAL_VIEWS[1]:
 
     col_map1, col_map2 = st.columns(2)
     with col_map1:
-        st.markdown("**Decision boundaries / category mapping**")
-        if not mapping.empty:
-            mp = mapping[mapping["variable"] == variable].copy()
+        st.markdown("**Unified decision boundaries / category mapping**")
+        if not downstream_mapping.empty:
+            mp = downstream_mapping[downstream_mapping["variable"] == variable].copy()
             if not mp.empty:
-                st.dataframe(mp.sort_values("snapshot", key=lambda col: col.astype(str)), hide_index=True, use_container_width=True)
+                dedup_cols = [c for c in ["segment", "cutoff", "category"] if c in mp.columns]
+                st.dataframe(mp[dedup_cols].drop_duplicates(), hide_index=True, use_container_width=True)
             else:
                 st.info("No split mapping was generated for this variable.")
         else:
@@ -1823,7 +1919,7 @@ elif active_view == ANALYTICAL_VIEWS[1]:
             interval_rows = []
             for snap in snapshots:
                 raw_values = pd.to_numeric(data.loc[data[snapshot_col] == snap, variable], errors="coerce").dropna()
-                cut_rows = mapping[(mapping["variable"] == variable) & (mapping["snapshot"] == snap)] if not mapping.empty and "cutoff" in mapping.columns else pd.DataFrame()
+                cut_rows = downstream_mapping[(downstream_mapping["variable"] == variable) & (downstream_mapping["snapshot"] == snap)] if not downstream_mapping.empty and "cutoff" in downstream_mapping.columns else pd.DataFrame()
                 cut_values = sorted(pd.to_numeric(cut_rows["cutoff"], errors="coerce").dropna().tolist()) if not cut_rows.empty else []
                 if raw_values.empty:
                     continue
@@ -1847,71 +1943,49 @@ elif active_view == ANALYTICAL_VIEWS[1]:
                 st.info("No non-missing numeric values are available in the selected snapshots.")
 
     st.divider()
-    section("Longitudinal Boundary Governance", "Lock a reference snapshot's auto-fitted CART splits across all snapshots or manually customize segment boundaries.")
+    section("Boundary Overrides & Single-Snapshot Refit", "Customize numeric cut-offs / category groups, change Missing treatment, or fit CART splits on a single development snapshot.")
 
     variable_snapshots = sorted(variable_detail["snapshot"].dropna().unique(), key=str)
     missing_segments = sorted(variable_detail["segment"].astype(str).unique().tolist())
     missing_choices = ["Keep separate"] + [x for x in missing_segments if x != "Missing"]
     missing_target = st.selectbox(
-        "Missing-value treatment (applies to both Reference Freeze & Manual Overrides)",
+        "Missing-value treatment (applies to both Baseline Snapshot Refit & Manual Overrides)",
         options=missing_choices,
         index=0,
         help="Keep missing values in a separate segment or merge them into an existing segment.",
         key=f"missing_merge_global_{variable}"
     )
 
-    # --- 1. ONE-CLICK REFERENCE-SNAPSHOT FREEZE ---
+    # --- 1. SINGLE-SNAPSHOT BASELINE REFIT & FREEZE ---
     with st.container(border=True):
         st.markdown("""
         <div class="freeze-banner">
-          <div class="freeze-banner-title">❄️ One-Click Reference-Snapshot Freeze</div>
-          <p class="freeze-banner-desc">Select a baseline development snapshot and lock its auto-fitted CART cut-offs (or category groups) across all selected snapshots for true out-of-time longitudinal tracking.</p>
+          <div class="freeze-banner-title">❄️ Single-Snapshot Development Refit &amp; Freeze</div>
+          <p class="freeze-banner-desc">Fit a fresh CART tree exclusively on one baseline development snapshot and apply its boundaries across all other snapshots for strict out-of-time validation.</p>
         </div>
         """, unsafe_allow_html=True)
 
-        ref_available_snaps = sorted(
-            mapping[mapping["variable"] == variable]["snapshot"].dropna().unique().tolist(),
-            key=str
-        ) if not mapping.empty else variable_snapshots
-
-        fz_col1, fz_col2 = st.columns([2, 3])
+        fz_col1, fz_btn_col, fz_reset_col = st.columns([2, 2, 1])
         with fz_col1:
             ref_snapshot = st.selectbox(
-                "Reference baseline snapshot",
-                options=ref_available_snaps if ref_available_snaps else variable_snapshots,
+                "Development baseline snapshot",
+                options=variable_snapshots,
                 index=0,
                 format_func=str,
                 key=f"ref_snap_select_{variable}"
             )
-        with fz_col2:
-            st.markdown("**Preview of reference snapshot boundaries**")
-            if not mapping.empty and ref_snapshot is not None:
-                ref_preview = mapping[(mapping["variable"] == variable) & (mapping["snapshot"] == ref_snapshot)]
-                if overrides.get(variable, "continuous") == "continuous" and "cutoff" in ref_preview.columns:
-                    preview_cuts = sorted(pd.to_numeric(ref_preview["cutoff"], errors="coerce").dropna().tolist())
-                    if preview_cuts:
-                        st.code(", ".join(f"{c:.8g}" for c in preview_cuts), language="text")
-                    else:
-                        st.caption("No cut-offs recorded for this snapshot.")
-                elif "category" in ref_preview.columns:
-                    valid_cat_prev = ref_preview[ref_preview["category"].notna() & (ref_preview["category"] != "<Missing values>")]
-                    if not valid_cat_prev.empty:
-                        grouped_prev = valid_cat_prev.groupby("segment")["category"].apply(lambda s: ", ".join(sorted(s.astype(str)))).to_dict()
-                        st.code(" | ".join(f"{seg}: [{cats}]" for seg, cats in sorted(grouped_prev.items())), language="text")
-                    else:
-                        st.caption("No category mappings recorded for this snapshot.")
-
-        fz_btn_col, fz_reset_col = st.columns([3, 1])
         with fz_btn_col:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
             freeze_clicked = st.button(
-                f"❄️ Freeze '{ref_snapshot}' rules across all {len(variable_snapshots)} snapshots",
+                f"❄️ Fit on '{ref_snapshot}' & Freeze",
                 type="primary",
                 use_container_width=True,
                 key=f"freeze_ref_btn_{variable}"
             )
         with fz_reset_col:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
             reset_clicked_top = st.button(
-                "Reset to auto CART",
+                "Reset to Pooled CART",
                 use_container_width=True,
                 disabled=not bool(active_manual),
                 key=f"reset_manual_top_{variable}"
@@ -1933,8 +2007,11 @@ elif active_view == ANALYTICAL_VIEWS[1]:
                         data.loc[data[snapshot_col].isin(variable_snapshots), variable]
                         .dropna().astype(str).unique().tolist()
                     )
-                ref_cuts, ref_cat_df, unseen_cats = extract_reference_rules(
-                    mapping, variable, overrides[variable], ref_snapshot, all_categories=all_observed_cats
+                scoped_data = data[data[snapshot_col].isin(selected_snapshots)].copy()
+                ref_cuts, ref_cat_df, unseen_cats = fit_single_snapshot_rules(
+                    scoped_data, variable, overrides[variable], target_col, snapshot_col,
+                    ref_snapshot, int(n_segments), int(min_leaf), default_value,
+                    all_categories=all_observed_cats
                 )
                 new_summaries, new_details, new_mappings = [], [], []
                 for snap in variable_snapshots:
@@ -1949,19 +2026,19 @@ elif active_view == ANALYTICAL_VIEWS[1]:
 
                 manual_results = st.session_state.get("manual_results_by_variable", {})
                 manual_results[variable] = {
-                    "source_label": f"Frozen Ref: {ref_snapshot}",
+                    "source_label": f"Frozen Dev Snapshot: {ref_snapshot}",
                     "summary": pd.concat([summary[summary["variable"] != variable], pd.DataFrame(new_summaries)], ignore_index=True),
                     "detail": pd.concat([detail[detail["variable"] != variable], pd.DataFrame(new_details)], ignore_index=True),
                     "mapping": pd.concat([mapping[mapping["variable"] != variable] if not mapping.empty else mapping, pd.DataFrame(new_mappings)], ignore_index=True)
                 }
                 st.session_state["manual_results_by_variable"] = manual_results
-                msg = f"Frozen reference snapshot '{ref_snapshot}' rules applied across all {len(variable_snapshots)} snapshots."
+                msg = f"Fitted CART splits on '{ref_snapshot}' and froze across all {len(variable_snapshots)} snapshots."
                 if unseen_cats:
                     msg += f" Note: {len(unseen_cats)} category(s) absent in '{ref_snapshot}' were assigned to S1: {', '.join(unseen_cats[:5])}."
                 st.success(msg)
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not freeze reference snapshot rules: {exc}")
+                st.error(f"Could not refit/freeze on baseline snapshot: {exc}")
 
     # --- 2. CUSTOM MANUAL OVERRIDES ---
     with st.expander("Custom manual cut-offs & category editor", expanded=False):
@@ -2334,10 +2411,10 @@ elif active_view == ANALYTICAL_VIEWS[3]:
         gini_series = manual_summary["gini"].dropna()
 
         m_iv1, m_iv2, m_g1, m_g2 = st.columns(4)
-        m_iv1.metric("Mean IV", f"{iv_series.mean():.4f}" if not iv_series.empty else "—")
-        m_iv2.metric("IV Range (Min – Max)", f"{iv_series.min():.3f} – {iv_series.max():.3f}" if not iv_series.empty else "—")
-        m_g1.metric("Mean Gini", f"{gini_series.mean():.4f}" if not gini_series.empty else "—")
-        m_g2.metric("Gini Std Dev", f"{gini_series.std(ddof=1):.4f}" if len(gini_series) > 1 else "0.0000")
+        m_iv1.metric("Pooled IV", f"{active_iv:.4f}" if pd.notna(active_iv) else "—")
+        m_iv2.metric("Snapshot IV Range", f"{iv_series.min():.3f} – {iv_series.max():.3f}" if not iv_series.empty else "—")
+        m_g1.metric("Pooled Gini", f"{active_gini:.4f}" if pd.notna(active_gini) else "—")
+        m_g2.metric("Snapshot Gini Std Dev", f"{gini_series.std(ddof=1):.4f}" if len(gini_series) > 1 else "0.0000")
 
         build_iv_gini_figure(
             manual_summary,
@@ -2354,9 +2431,6 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 hide_index=True,
                 use_container_width=True
             )
-
-    if not active_manual:
-        st.warning("Methodological note: Because auto-fitted cut-offs are re-estimated independently in each snapshot, S1/S2/etc. represent ordinal buckets rather than fixed intervals. Switch to **🎛️ Segment Explorer & Overrides** in the left sidebar and use **One-Click Reference-Snapshot Freeze** for strict longitudinal comparability.")
 
 # --------------------------- 04. Workbook Export ---------------------------
 
@@ -2437,10 +2511,10 @@ selected_overview = pd.DataFrame([{
     "default_value": str(default_value),
     "snapshot_indicator": snapshot_col,
     "snapshots_included": len(selected_snapshots),
-    "segmentation_rule_mode": active_manual.get("source_label", "Manual Override") if active_manual else "Auto CART per Snapshot",
-    "mean_iv": float(selected_summary["iv"].mean()) if not selected_summary.empty else np.nan,
-    "mean_auc": float(selected_summary["auc"].mean()) if "auc" in selected_summary.columns and not selected_summary.empty else np.nan,
-    "mean_gini": float(selected_summary["gini"].mean()) if "gini" in selected_summary.columns and not selected_summary.empty else np.nan,
+    "segmentation_rule_mode": active_manual.get("source_label", "Manual Override") if active_manual else "Pooled CART (All Snapshots)",
+    "pooled_iv": active_iv,
+    "pooled_auc": active_auc,
+    "pooled_gini": active_gini,
     "account_snapshot_observations": int(selected_detail["count"].sum()) if not selected_detail.empty else 0,
     "defaults_across_segment_snapshots": int(selected_detail["defaults"].sum()) if not selected_detail.empty else 0
 }])
@@ -2469,7 +2543,7 @@ with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
 
 output = io.BytesIO()
 with pd.ExcelWriter(output, engine="openpyxl") as writer:
-    ranking.to_excel(writer, sheet_name="IV_AUC_Gini_Ranking", index=False)
+    ranking.to_excel(writer, sheet_name="Pooled_IV_AUC_Gini_Ranking", index=False)
     downstream_summary.to_excel(writer, sheet_name="Snapshot_IV_AUC_Gini", index=False)
     downstream_detail.to_excel(writer, sheet_name="Segment_Detail", index=False)
     downstream_mapping.to_excel(writer, sheet_name="Cutoffs_Category_Map", index=False)
@@ -2511,7 +2585,7 @@ with exp1:
 with exp2:
     with st.container(border=True):
         st.markdown("**Full Portfolio Analysis Package**")
-        st.caption("Consolidated multi-variable workbook: global IV/AUC/Gini leaderboard, snapshot metrics, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
+        st.caption("Consolidated multi-variable workbook: pooled IV/AUC/Gini leaderboard, snapshot metrics, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
         st.download_button(
             "Download full portfolio report (.xlsx)",
             data=output.getvalue(),
