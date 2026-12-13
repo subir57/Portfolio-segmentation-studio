@@ -447,7 +447,7 @@ def detect_crossovers(detail, variable):
 
 
 def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
-    """Pearson chi-square test of equal default proportions across segments."""
+    """Pearson chi-square test of default-rate heterogeneity across segments."""
     d = detail_for_variable.copy()
     if snapshot_value is not None:
         d = d[d["snapshot"] == snapshot_value]
@@ -472,6 +472,79 @@ def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
         "total_cells": int(expected.size),
         "contingency": grouped.reset_index()
     }
+
+
+def compute_consecutive_segment_spreads(detail_for_variable):
+    """
+    Calculate snapshot-by-snapshot ODR differences (in percentage points) between
+    consecutive non-missing ordered segments (e.g., S2 - S1, S3 - S2), plus
+    temporal stability statistics (mean, min, max, std_dev) per pair.
+    """
+    if detail_for_variable.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    d = detail_for_variable.copy()
+    d["segment_str"] = d["segment"].astype(str)
+    non_missing = [s for s in d["segment_str"].unique() if s != "Missing"]
+    ordered_segs = sorted(
+        non_missing,
+        key=lambda x: (0, int(x[1:])) if x.startswith("S") and x[1:].isdigit() else (1, x)
+    )
+    if len(ordered_segs) < 2:
+        return pd.DataFrame(), pd.DataFrame()
+
+    piv = d.pivot_table(index="snapshot", columns="segment_str", values="odr", aggfunc="mean")
+    piv = piv.sort_index(key=lambda idx: idx.astype(str))
+
+    spread_records = []
+    for s_low, s_high in zip(ordered_segs[:-1], ordered_segs[1:]):
+        if s_low not in piv.columns or s_high not in piv.columns:
+            continue
+        pair_label = f"{s_high} − {s_low}"
+        for snap, row in piv.iterrows():
+            odr_low = row[s_low]
+            odr_high = row[s_high]
+            if pd.notna(odr_low) and pd.notna(odr_high):
+                diff_pp = (float(odr_high) - float(odr_low)) * 100.0
+                spread_records.append({
+                    "snapshot": snap,
+                    "snapshot_label": str(snap),
+                    "segment_pair": pair_label,
+                    "lower_segment": s_low,
+                    "higher_segment": s_high,
+                    "lower_odr_pct": float(odr_low) * 100.0,
+                    "higher_odr_pct": float(odr_high) * 100.0,
+                    "odr_diff_pp": diff_pp
+                })
+
+    spread_df = pd.DataFrame(spread_records)
+    if spread_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    summary_rows = []
+    pair_order = [f"{s_high} − {s_low}" for s_low, s_high in zip(ordered_segs[:-1], ordered_segs[1:])]
+    for pair in pair_order:
+        sub_p = spread_df[spread_df["segment_pair"] == pair]["odr_diff_pp"].dropna()
+        if sub_p.empty:
+            continue
+        mean_val = float(sub_p.mean())
+        min_val = float(sub_p.min())
+        max_val = float(sub_p.max())
+        std_val = float(sub_p.std(ddof=1)) if len(sub_p) > 1 else 0.0
+        cv_val = (std_val / abs(mean_val)) if abs(mean_val) > 1e-9 else np.nan
+        same_sign = int((sub_p > 0).sum()) if mean_val >= 0 else int((sub_p < 0).sum())
+        summary_rows.append({
+            "segment_pair": pair,
+            "snapshots": int(len(sub_p)),
+            "mean_diff_pp": mean_val,
+            "min_diff_pp": min_val,
+            "max_diff_pp": max_val,
+            "std_dev_pp": std_val,
+            "cv": cv_val,
+            "consistent_direction_snapshots": f"{same_sign}/{len(sub_p)}"
+        })
+
+    return spread_df, pd.DataFrame(summary_rows)
 
 
 # --------------------------- Institutional UI Theme & Helpers ---------------------------
@@ -982,10 +1055,10 @@ st.markdown("""
 <div class="hero">
   <div class="hero-top">
     <div class="eyebrow"><span class="eyebrow-dot"></span>Credit Risk Model Governance &amp; Analytics</div>
-    <div class="hero-chip">CART · WoE / IV · χ² Homogeneity</div>
+    <div class="hero-chip">CART · WoE / IV · χ² Heterogeneity</div>
   </div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Discover risk-differentiating candidate splits, audit Information Value stability, freeze reference-snapshot boundaries or apply expert overrides, and validate cohort homogeneity across observation snapshots.</p>
+  <p>Discover risk-differentiating candidate splits, audit Information Value stability, freeze reference-snapshot boundaries or apply expert overrides, and validate cohort heterogeneity across observation snapshots.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1051,7 +1124,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² default-rate homogeneity, detect rank crossovers, and export multi-sheet workbooks.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² default-rate heterogeneity, detect rank crossovers, and export multi-sheet workbooks.</div>
         </div>
       </div>
     </div>
@@ -1384,6 +1457,8 @@ box_data = test_detail.copy()
 if not box_data.empty:
     box_data["snapshot_label"] = box_data["snapshot"].astype(str)
     box_data["odr_pct"] = box_data["odr"] * 100
+
+spread_df, spread_summary_df = compute_consecutive_segment_spreads(test_detail)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
@@ -1876,8 +1951,8 @@ elif active_view == ANALYTICAL_VIEWS[2]:
 elif active_view == ANALYTICAL_VIEWS[3]:
     test_variable = analysis_variable
 
-    st.markdown("### 1. Pooled homogeneity test · Pearson chi-square")
-    st.caption("Null hypothesis: default proportion is identical across all segments. Alternative: at least one segment exhibits a distinct default proportion.")
+    st.markdown("### 1. Pooled heterogeneity test · Pearson chi-square")
+    st.caption("Null hypothesis ($H_0$): default rate is homogeneous across all segments. Alternative ($H_1$): segments exhibit heterogeneous default rates.")
     if overall is None:
         st.warning("The overall chi-square test cannot be calculated: at least two populated segments and both default outcomes are required.")
     else:
@@ -1888,21 +1963,21 @@ elif active_view == ANALYTICAL_VIEWS[3]:
         c.metric("P-value", f"{pval:.4g}")
         dcol.metric("Observations", f"{overall['observations']:,}")
         if pval < 0.05:
-            st.success("Reject homogeneity at α = 0.05: statistically significant risk differentiation across segments.")
+            st.success("Heterogeneity confirmed at α = 0.05: statistically significant risk differentiation across segments.")
         else:
-            st.info("Do not reject homogeneity at α = 0.05: insufficient evidence of distinct default rates across segments.")
+            st.info("No significant heterogeneity at α = 0.05: insufficient evidence of distinct default rates across segments.")
         if overall["minimum_expected_count"] < 5:
             st.warning(f"Asymptotic approximation note: minimum expected cell count is {overall['minimum_expected_count']:.2f} ({overall['expected_below_5_cells']} of {overall['total_cells']} cells below 5).")
         with st.expander("Overall contingency table (Goods vs. Defaults)"):
             st.dataframe(overall["contingency"], hide_index=True, use_container_width=True)
 
     st.divider()
-    st.markdown("### 2. Snapshot-wise homogeneity tracking")
+    st.markdown("### 2. Snapshot-wise heterogeneity tracking")
     if snap_tests.empty:
         st.info("No snapshot has sufficient data to calculate a chi-square test.")
     else:
         snap_tests_view = snap_tests.copy()
-        snap_tests_view["result_at_5pct"] = np.where(snap_tests_view["p_value"] < 0.05, "Different default rates", "No significant difference")
+        snap_tests_view["result_at_5pct"] = np.where(snap_tests_view["p_value"] < 0.05, "Heterogeneous default rates", "No significant difference")
         st.dataframe(
             snap_tests_view.style.format({"chi_square": "{:.3f}", "p_value": "{:.4g}", "minimum_expected_count": "{:.2f}"}),
             hide_index=True, use_container_width=True
@@ -1910,7 +1985,7 @@ elif active_view == ANALYTICAL_VIEWS[3]:
         snap_tests_view["snapshot_label"] = snap_tests_view["snapshot"].astype(str)
         snap_tests_view = snap_tests_view.sort_values("snapshot_label")
         snap_tests_view["critical_value_5pct"] = snap_tests_view["degrees_freedom"].apply(lambda df_val: float(chi2.ppf(0.95, df_val)))
-        snap_tests_view["significance"] = np.where(snap_tests_view["chi_square"] > snap_tests_view["critical_value_5pct"], "Significant at 5%", "Not significant at 5%")
+        snap_tests_view["significance"] = np.where(snap_tests_view["chi_square"] > snap_tests_view["critical_value_5pct"], "Heterogeneous (p < 0.05)", "Not significant at 5%")
 
         ch1, ch2 = st.columns(2)
         with ch1:
@@ -1932,7 +2007,7 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 hovertemplate="Snapshot: %{x}<br>5% critical value: %{y:.3f}<extra></extra>"
             ))
             chi_fig.update_layout(
-                title="Chi-square statistic vs. 5% critical value",
+                title="Chi-square heterogeneity statistic vs. 5% critical value",
                 xaxis_title="Snapshot", yaxis_title="Pearson χ² statistic"
             )
             styled_plot(chi_fig, 380)
@@ -1943,7 +2018,7 @@ elif active_view == ANALYTICAL_VIEWS[3]:
             pval_fig = px.line(
                 pval_plot, x="snapshot_label", y="minus_log10_p", markers=True,
                 labels={"snapshot_label": "Snapshot", "minus_log10_p": "-log10(p-value)"},
-                title="Snapshot significance strength (-log10 p-value)"
+                title="Snapshot heterogeneity significance (-log10 p-value)"
             )
             pval_fig.update_traces(line=dict(color="#0D9488", width=2.5))
             pval_fig.add_hline(y=-np.log10(0.05), line_dash="dash", line_color="#DC2626", annotation_text="α = 0.05")
@@ -1989,6 +2064,75 @@ elif active_view == ANALYTICAL_VIEWS[3]:
         styled_plot(box_fig, 440)
         with st.expander("View snapshot observations behind the box plot"):
             st.dataframe(box_data[["snapshot", "segment", "count", "defaults", "odr"]].sort_values(["segment", "snapshot"]), hide_index=True, use_container_width=True)
+
+    st.divider()
+    st.markdown("### 4. Consecutive-segment ODR separation & temporal stability")
+    st.caption("Tracks the percentage-point (pp) ODR gap between adjacent ordered segments across snapshots. Sustained non-zero separation with low standard deviation demonstrates stable risk differentiation over time.")
+    if spread_df.empty or spread_summary_df.empty:
+        st.info("At least two non-missing ordered segments across snapshots are required to compute consecutive ODR spreads.")
+    else:
+        spread_fig = go.Figure()
+        pair_palette = ["#1D4ED8", "#0D9488", "#D97706", "#7C3AED", "#DC2626", "#0284C7", "#65A30D", "#DB2777"]
+        for idx, pair_name in enumerate(spread_summary_df["segment_pair"].tolist()):
+            sub_pair = spread_df[spread_df["segment_pair"] == pair_name].sort_values("snapshot_label")
+            color = pair_palette[idx % len(pair_palette)]
+            custom_spread = np.column_stack([
+                sub_pair["lower_odr_pct"].to_numpy(),
+                sub_pair["higher_odr_pct"].to_numpy()
+            ])
+            spread_fig.add_trace(go.Scatter(
+                x=sub_pair["snapshot_label"],
+                y=sub_pair["odr_diff_pp"],
+                mode="lines+markers",
+                name=pair_name,
+                line=dict(color=color, width=2.5),
+                marker=dict(size=7, color=color),
+                customdata=custom_spread,
+                hovertemplate=(
+                    f"Pair: {pair_name}<br>"
+                    "Snapshot: %{x}<br>"
+                    "ODR Spread: %{y:+.2f} pp<br>"
+                    "Lower Seg ODR: %{customdata[0]:.2f}%<br>"
+                    "Higher Seg ODR: %{customdata[1]:.2f}%<extra></extra>"
+                )
+            ))
+        spread_fig.add_hline(
+            y=0.0,
+            line_dash="dash",
+            line_color="#94A3B8",
+            annotation_text="0.00 pp (Zero separation / Crossover boundary)",
+            annotation_position="bottom right"
+        )
+        spread_fig.update_layout(
+            title=f"ODR difference between consecutive segments over time (pp) · {test_variable}",
+            xaxis_title="Snapshot",
+            yaxis_title="ODR Spread (Percentage Points)"
+        )
+        styled_plot(spread_fig, 420)
+
+        st.markdown("**Consecutive-segment ODR spread stability summary**")
+        st.dataframe(
+            spread_summary_df,
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "segment_pair": st.column_config.TextColumn("Adjacent Segment Pair"),
+                "snapshots": st.column_config.NumberColumn("Snapshots", format="%d"),
+                "mean_diff_pp": st.column_config.NumberColumn("Mean Spread (pp)", format="%+.2f"),
+                "min_diff_pp": st.column_config.NumberColumn("Min Spread (pp)", format="%+.2f"),
+                "max_diff_pp": st.column_config.NumberColumn("Max Spread (pp)", format="%+.2f"),
+                "std_dev_pp": st.column_config.NumberColumn("Std Dev (pp)", format="%.2f"),
+                "cv": st.column_config.NumberColumn("Coeff. of Variation", format="%.2f"),
+                "consistent_direction_snapshots": st.column_config.TextColumn("Direction Stability")
+            }
+        )
+        with st.expander("View snapshot-level consecutive ODR spread table"):
+            st.dataframe(
+                spread_df[["snapshot", "segment_pair", "lower_odr_pct", "higher_odr_pct", "odr_diff_pp"]]
+                .style.format({"lower_odr_pct": "{:.2f}%", "higher_odr_pct": "{:.2f}%", "odr_diff_pp": "{:+.2f} pp"}),
+                hide_index=True,
+                use_container_width=True
+            )
 
     if not active_manual:
         st.warning("Methodological note: Because auto-fitted cut-offs are re-estimated independently in each snapshot, S1/S2/etc. represent ordinal buckets rather than fixed intervals. Switch to **🎛️ Segment Explorer & Overrides** in the left sidebar and use **One-Click Reference-Snapshot Freeze** for strict longitudinal comparability.")
@@ -2037,7 +2181,7 @@ if overall is not None:
         "minimum_expected_count": overall["minimum_expected_count"],
         "expected_below_5_cells": overall["expected_below_5_cells"],
         "total_cells": overall["total_cells"],
-        "result_at_5pct": "Different default rates" if overall["p_value"] < 0.05 else "No significant difference"
+        "result_at_5pct": "Heterogeneous default rates" if overall["p_value"] < 0.05 else "No significant difference"
     })
     selected_contingency = overall["contingency"].copy()
 
@@ -2048,7 +2192,7 @@ if not selected_snapshot_tests.empty and "critical_value_5pct" not in selected_s
     )
 if not selected_snapshot_tests.empty:
     selected_snapshot_tests["result_at_5pct"] = np.where(
-        selected_snapshot_tests["p_value"] < 0.05, "Different default rates", "No significant difference"
+        selected_snapshot_tests["p_value"] < 0.05, "Heterogeneous default rates", "No significant difference"
     )
 
 selected_portfolio_source = data[data[snapshot_col].isin(selected_snapshots)][[snapshot_col, target_col]].dropna().copy()
@@ -2093,6 +2237,10 @@ with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
     (box_data[["snapshot", "segment", "count", "defaults", "odr"]] if not box_data.empty else pd.DataFrame()).to_excel(
         writer, sheet_name="Heterogeneity_BoxData", index=False
     )
+    spread_summary_df.to_excel(writer, sheet_name="Consecutive_Spread_Summary", index=False)
+    (spread_df.drop(columns=["snapshot_label"]) if not spread_df.empty else pd.DataFrame()).to_excel(
+        writer, sheet_name="Consecutive_Spread_Trend", index=False
+    )
     selected_cross.to_excel(writer, sheet_name="Crossover_Alerts", index=False)
 
 output = io.BytesIO()
@@ -2120,13 +2268,13 @@ with pd.ExcelWriter(output, engine="openpyxl") as writer:
             if snap_test is not None:
                 homogeneity_rows.append({"variable": v, "scope": "Snapshot-wise", "snapshot": snap, **{k: snap_test[k] for k in ["chi_square", "p_value", "degrees_freedom", "segments_tested", "observations", "minimum_expected_count", "expected_below_5_cells"]}})
     if homogeneity_rows:
-        pd.DataFrame(homogeneity_rows).to_excel(writer, sheet_name="ChiSquare_Tests", index=False)
+        pd.DataFrame(homogeneity_rows).to_excel(writer, sheet_name="ChiSquare_Heterogeneity", index=False)
 
 exp1, exp2 = st.columns(2)
 with exp1:
     with st.container(border=True):
         st.markdown(f"**Active Variable Deep-Dive (`{selected_variable}`)**")
-        st.caption("13 worksheets: IV trend, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square tests, box-plot data, and crossover alerts.")
+        st.caption("15 worksheets: IV trend, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR spread stability, box-plot data, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
@@ -2139,7 +2287,7 @@ with exp1:
 with exp2:
     with st.container(border=True):
         st.markdown("**Full Portfolio Analysis Package**")
-        st.caption("Consolidated multi-variable workbook: global IV leaderboard, snapshot IVs, segment details, cut-off mappings, crossovers, and chi-square results.")
+        st.caption("Consolidated multi-variable workbook: global IV leaderboard, snapshot IVs, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
         st.download_button(
             "Download full portfolio report (.xlsx)",
             data=output.getvalue(),
