@@ -4,6 +4,7 @@ import json
 import math
 import re
 import tempfile
+import zipfile
 from datetime import datetime
 
 import numpy as np
@@ -117,6 +118,124 @@ def load_portfolio_file(uploaded_file, excel_sheet=0, text_delimiter="Auto-detec
         return next(iter(result.values()))
 
     raise ValueError(f"Unsupported file extension: .{ext}")
+
+
+def apply_optional_input_filters(df):
+    """
+    Optional pre-analysis filtering widget rendered immediately after file upload.
+    Allows multi-column value/range selection plus an optional pandas query string,
+    and returns (filtered_df, filter_signature_tuple).
+    """
+    raw_count = len(df)
+    with st.expander("Optional input data filtering (slice population before analysis)", expanded=False):
+        enable_filter = st.toggle(
+            "Enable input data filter",
+            value=False,
+            key="enable_input_data_filter",
+            help="Filter observations by column values, numeric ranges, or a custom query expression before running segmentation."
+        )
+        if not enable_filter:
+            return df, ("no_filter",)
+
+        st.caption("Select one or more columns to restrict the input population, or enter a custom pandas query expression below.")
+        filter_cols = st.multiselect(
+            "Columns to filter on",
+            options=list(df.columns),
+            default=[],
+            key="input_filter_columns"
+        )
+
+        filtered = df.copy()
+        filter_specs = []
+        MISSING_TOKEN = "<Missing / NaN>"
+
+        if filter_cols:
+            for idx in range(0, len(filter_cols), 2):
+                row_cols = st.columns(2)
+                for j, col in enumerate(filter_cols[idx:idx + 2]):
+                    with row_cols[j]:
+                        s = filtered[col]
+                        if pd.api.types.is_numeric_dtype(s) and s.nunique(dropna=True) > 15:
+                            non_na = pd.to_numeric(s, errors="coerce").dropna()
+                            if non_na.empty:
+                                st.info(f"`{col}` contains only missing values.")
+                                continue
+                            c_min, c_max = float(non_na.min()), float(non_na.max())
+                            if c_min < c_max:
+                                sel_range = st.slider(
+                                    f"{col} range",
+                                    min_value=c_min,
+                                    max_value=c_max,
+                                    value=(c_min, c_max),
+                                    key=f"in_flt_num_{col}"
+                                )
+                                keep_na = True
+                                if s.isna().any():
+                                    keep_na = st.checkbox(
+                                        f"Include missing values in `{col}`",
+                                        value=True,
+                                        key=f"in_flt_na_{col}"
+                                    )
+                                num_s = pd.to_numeric(filtered[col], errors="coerce")
+                                mask = num_s.between(sel_range[0], sel_range[1], inclusive="both")
+                                if keep_na:
+                                    mask = mask | num_s.isna()
+                                filtered = filtered[mask]
+                                filter_specs.append((col, "range", sel_range[0], sel_range[1], keep_na))
+                            else:
+                                st.caption(f"`{col}` has a single value ({c_min}).")
+                        else:
+                            has_na = bool(s.isna().any())
+                            unique_vals = sorted(s.dropna().astype(str).unique().tolist())
+                            options = ([MISSING_TOKEN] if has_na else []) + unique_vals
+                            if len(options) > 500:
+                                st.warning(f"`{col}` has {len(options):,} unique values. Use the custom query box below to filter high-cardinality fields.")
+                                continue
+                            chosen = st.multiselect(
+                                f"{col} values",
+                                options=options,
+                                default=options,
+                                key=f"in_flt_cat_{col}"
+                            )
+                            include_missing = MISSING_TOKEN in chosen
+                            allowed_str = {v for v in chosen if v != MISSING_TOKEN}
+                            mask = filtered[col].dropna().astype(str).isin(allowed_str)
+                            full_mask = pd.Series(False, index=filtered.index)
+                            full_mask.loc[mask.index] = mask
+                            if include_missing:
+                                full_mask = full_mask | filtered[col].isna()
+                            filtered = filtered[full_mask]
+                            filter_specs.append((col, "in", tuple(sorted(chosen))))
+
+        custom_query = st.text_input(
+            "Custom query expression (optional, pandas syntax)",
+            value="",
+            placeholder="e.g. age >= 21 and dpd <= 90 and region != 'North'",
+            key="input_filter_custom_query",
+            help="Uses DataFrame.query(). Backtick column names with spaces, e.g. `Annual Income` > 50000."
+        )
+        if custom_query.strip():
+            try:
+                filtered = filtered.query(custom_query.strip())
+                filter_specs.append(("__query__", custom_query.strip()))
+            except Exception as exc:
+                st.error(f"Invalid query expression: {exc}")
+                st.stop()
+
+        retained_count = len(filtered)
+        removed_count = raw_count - retained_count
+        retained_pct = (retained_count / raw_count * 100.0) if raw_count else 0.0
+
+        fc1, fc2, fc3 = st.columns(3)
+        fc1.metric("Filtered Observations", f"{retained_count:,}")
+        fc2.metric("Excluded Observations", f"{removed_count:,}")
+        fc3.metric("Population Retained", f"{retained_pct:.1f}%")
+
+        if filtered.empty:
+            st.error("The active input data filters excluded all observations. Relax your filter criteria to proceed.")
+            st.stop()
+
+        return filtered.reset_index(drop=True), ("filtered", tuple(filter_specs))
 
 
 def safe_binary_target(series, default_value=None):
@@ -1341,6 +1460,498 @@ def build_iv_gini_figure(df_series, title_text, height=380):
     styled_plot(fig, height)
 
 
+# --------------------------- Visual Report, Image & Findings Export ---------------------------
+
+def apply_export_plot_theme(fig, height=410):
+    """Apply the studio Plotly theme without rendering to Streamlit."""
+    trace_names = [str(getattr(trace, "name", "")) for trace in fig.data]
+    color_map = segment_color_map(trace_names)
+    for trace in fig.data:
+        trace_type = getattr(trace, "type", "")
+        if trace_type == "heatmap":
+            continue
+        trace_name = str(getattr(trace, "name", ""))
+        if trace_name in color_map:
+            color = color_map[trace_name]
+            if trace_type == "bar":
+                trace.marker.color = color
+            elif trace_type == "box":
+                trace.marker.color = color
+                trace.line.color = color
+            else:
+                if hasattr(trace, "line"):
+                    trace.line.color = color
+                if hasattr(trace, "marker"):
+                    trace.marker.color = color
+    is_heatmap = any(getattr(t, "type", "") == "heatmap" for t in fig.data)
+    fig.update_layout(
+        template="plotly_white",
+        height=height,
+        font=dict(family="Inter, Arial, sans-serif", color="#1E293B", size=12),
+        margin=dict(l=36, r=28, t=64, b=44),
+        title=dict(font=dict(family="Plus Jakarta Sans, Arial, sans-serif", size=15.5, color="#0F172A"), x=0.015, xanchor="left"),
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+            bgcolor="rgba(255,255,255,0.85)", font=dict(size=11.5)
+        ),
+        hovermode="closest" if is_heatmap else "x unified",
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        xaxis=dict(showgrid=False, linecolor="#CBD5E1", tickfont=dict(size=11, color="#475569")),
+        yaxis=dict(gridcolor="#F1F5F9", zeroline=False, tickfont=dict(size=11, color="#475569"))
+    )
+    return fig
+
+
+def generate_executive_findings(
+    variable, var_type, rule_mode, active_iv, active_auc, active_gini,
+    manual_summary, segment_summary, share_data, overall_chi2,
+    snap_tests, cross_df, ratio_summary_df
+):
+    """Generate structured, data-driven credit risk governance findings."""
+    findings = []
+    iv_band, _ = iv_strength_badge(active_iv)
+
+    # 1. Discriminatory Power
+    auc_txt = f"{active_auc:.4f}" if pd.notna(active_auc) else "N/A"
+    gini_txt = f"{active_gini:.4f}" if pd.notna(active_gini) else "N/A"
+    iv_series = manual_summary["iv"].dropna() if not manual_summary.empty and "iv" in manual_summary.columns else pd.Series(dtype=float)
+    gini_series = manual_summary["gini"].dropna() if not manual_summary.empty and "gini" in manual_summary.columns else pd.Series(dtype=float)
+    iv_range_txt = f" Snapshot IV ranged from {iv_series.min():.3f} to {iv_series.max():.3f}." if not iv_series.empty else ""
+    gini_std_txt = f" Snapshot Gini std dev is {gini_series.std(ddof=1):.4f}." if len(gini_series) > 1 else ""
+    findings.append({
+        "category": "Discriminatory Power",
+        "status": "Strong" if active_iv >= 0.30 else ("Moderate" if active_iv >= 0.10 else "Weak"),
+        "headline": f"Pooled IV of {active_iv:.4f} ({iv_band}) with ROC-AUC {auc_txt} and Gini {gini_txt}",
+        "detail": (
+            f"`{variable}` ({var_type}) evaluated under {rule_mode} delivers a pooled IV of {active_iv:.4f}, "
+            f"ROC-AUC of {auc_txt}, and Gini of {gini_txt}.{iv_range_txt}{gini_std_txt}"
+        )
+    })
+
+    # 2. Risk Heterogeneity (Chi-Square)
+    if overall_chi2 is not None:
+        sig_snaps = int((snap_tests["p_value"] < 0.05).sum()) if not snap_tests.empty else 0
+        tot_snaps = int(len(snap_tests)) if not snap_tests.empty else 0
+        is_sig = overall_chi2["p_value"] < 0.05
+        sparse_note = (
+            f" Note: {overall_chi2['expected_below_5_cells']} of {overall_chi2['total_cells']} contingency cells have expected count below 5."
+            if overall_chi2["minimum_expected_count"] < 5 else ""
+        )
+        findings.append({
+            "category": "Statistical Heterogeneity",
+            "status": "Pass" if is_sig else "Review",
+            "headline": (
+                f"Statistically significant risk separation (χ² = {overall_chi2['chi_square']:.2f}, p = {overall_chi2['p_value']:.3g})"
+                if is_sig else
+                f"No statistically significant risk separation at α = 0.05 (p = {overall_chi2['p_value']:.3g})"
+            ),
+            "detail": (
+                f"Across {overall_chi2['segments_tested']} segments and {overall_chi2['observations']:,} observations, "
+                f"{sig_snaps}/{tot_snaps} individual snapshots reject homogeneity at α = 0.05.{sparse_note}"
+            )
+        })
+
+    # 3. Rank-Order Consistency & Crossovers
+    n_cross = len(cross_df) if cross_df is not None else 0
+    if n_cross == 0:
+        findings.append({
+            "category": "Rank-Order Stability",
+            "status": "Pass",
+            "headline": "Zero ODR rank-order crossovers across consecutive snapshots",
+            "detail": "Segment risk ordering remained strictly consistent between all adjacent observation snapshots."
+        })
+    else:
+        cross_snaps = cross_df["to_snapshot"].nunique()
+        findings.append({
+            "category": "Rank-Order Stability",
+            "status": "Watch" if n_cross <= 3 else "Review",
+            "headline": f"{n_cross} pairwise ODR rank reversal(s) across {cross_snaps} snapshot transition(s)",
+            "detail": (
+                "Observed default rates crossed between consecutive snapshots. Review whether segment boundaries "
+                "should be merged or recalibrated to enforce monotonic risk ordering."
+            )
+        })
+
+    # 4. Consecutive Segment Separation (ODR Ratios)
+    if ratio_summary_df is not None and not ratio_summary_df.empty:
+        weakest = ratio_summary_df.sort_values("mean_ratio", ascending=True).iloc[0]
+        strongest = ratio_summary_df.sort_values("mean_ratio", ascending=False).iloc[0]
+        findings.append({
+            "category": "Adjacent Segment Separation",
+            "status": "Pass" if weakest["mean_ratio"] >= 1.25 else "Watch",
+            "headline": (
+                f"Mean adjacent ODR ratios span {weakest['mean_ratio']:.2f}x ({weakest['segment_ratio_pair']}) "
+                f"to {strongest['mean_ratio']:.2f}x ({strongest['segment_ratio_pair']})"
+            ),
+            "detail": (
+                f"The narrowest adjacent separation is {weakest['segment_ratio_pair']} "
+                f"(mean {weakest['mean_ratio']:.2f}x, above 1.00x in {weakest['snapshots_above_1x']} snapshots). "
+                f"The widest separation is {strongest['segment_ratio_pair']} (mean {strongest['mean_ratio']:.2f}x)."
+            )
+        })
+
+    # 5. Population Concentration & Stability
+    if segment_summary is not None and not segment_summary.empty:
+        largest = segment_summary.sort_values("account_share", ascending=False).iloc[0]
+        smallest = segment_summary.sort_values("account_share", ascending=True).iloc[0]
+        max_shift_txt = ""
+        if share_data is not None and not share_data.empty:
+            piv_sh = share_data.pivot_table(index="snapshot", columns="segment", values="account_share_pct", aggfunc="mean").sort_index(key=lambda i: i.astype(str))
+            if len(piv_sh) >= 2:
+                max_shift = float(piv_sh.diff().abs().max().max())
+                max_shift_txt = f" Maximum single-period segment share shift is {max_shift:.2f} pp."
+        findings.append({
+            "category": "Population Distribution",
+            "status": "Watch" if largest["account_share"] > 0.70 or smallest["account_share"] < 0.02 else "Pass",
+            "headline": (
+                f"Segment shares range from {smallest['account_share']:.1%} ({smallest['segment']}) "
+                f"to {largest['account_share']:.1%} ({largest['segment']})"
+            ),
+            "detail": (
+                f"Highest-risk segment ODR is {segment_summary['odr'].max():.2%} vs. lowest-risk segment ODR of "
+                f"{segment_summary['odr'].min():.2%}.{max_shift_txt}"
+            )
+        })
+
+    return findings
+
+
+def build_export_figures(
+    variable, filtered_ranking, portfolio_odr, segment_summary,
+    manual_summary, manual_detail, share_data, odr_pivot,
+    snap_tests, box_data, ratio_df, ratio_summary_df
+):
+    """Build all styled Plotly figures for the active variable export."""
+    figures = []
+
+    # 1. Variable Leaderboard (Pooled IV)
+    if filtered_ranking is not None and not filtered_ranking.empty:
+        rv = filtered_ranking.sort_values("iv", ascending=True)
+        fig = px.bar(
+            rv, x="iv", y="variable", color="type", orientation="h",
+            color_discrete_map={"continuous": "#1D4ED8", "categorical": "#0D9488"},
+            labels={"iv": "Information Value (IV)", "variable": ""},
+            title="01 · Variable Predictive Power Leaderboard (Pooled IV)"
+        )
+        figures.append(("01_variable_leaderboard_iv", "Variable Predictive Power Leaderboard (Pooled IV)", apply_export_plot_theme(fig, max(360, 44 * len(rv) + 100))))
+
+    # 2. Portfolio Baseline ODR
+    if portfolio_odr is not None and not portfolio_odr.empty:
+        po = portfolio_odr.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        po["snapshot_label"] = po["snapshot"].astype(str)
+        fig = px.line(
+            po, x="snapshot_label", y="portfolio_odr", markers=True,
+            labels={"snapshot_label": "Snapshot", "portfolio_odr": "Portfolio ODR"},
+            title="02 · Baseline Portfolio Observed Default Rate (ODR)"
+        )
+        fig.update_yaxes(tickformat=".2%")
+        fig.update_traces(line=dict(color="#1D4ED8", width=2.5), marker=dict(size=7, color="#1D4ED8"))
+        figures.append(("02_portfolio_baseline_odr", "Baseline Portfolio ODR Across Snapshots", apply_export_plot_theme(fig, 360)))
+
+    # 3. Pooled Segment ODR Profile
+    if segment_summary is not None and not segment_summary.empty:
+        ss = segment_summary.copy()
+        ss["odr_pct"] = ss["odr"] * 100
+        fig = px.bar(
+            ss, x="segment", y="odr_pct", color="segment", text_auto=".2f",
+            labels={"segment": "Segment", "odr_pct": "ODR (%)"},
+            title=f"03 · Pooled Segment ODR Profile · {variable}"
+        )
+        fig.update_layout(showlegend=False)
+        figures.append(("03_pooled_segment_odr", f"Pooled Segment ODR Profile · {variable}", apply_export_plot_theme(fig, 360)))
+
+    # 4. IV Trend
+    if manual_summary is not None and not manual_summary.empty:
+        ms = manual_summary.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        ms["snapshot_label"] = ms["snapshot"].astype(str)
+        fig = px.line(
+            ms, x="snapshot_label", y="iv", markers=True,
+            labels={"snapshot_label": "Snapshot", "iv": "Information Value"},
+            title=f"04 · Information Value (IV) Trend · {variable}"
+        )
+        fig.update_traces(line=dict(color="#1D4ED8", width=2.5), marker=dict(size=7, color="#1D4ED8"))
+        figures.append(("04_iv_trend", f"Information Value Trend · {variable}", apply_export_plot_theme(fig, 360)))
+
+        # 5. ROC-AUC & Gini Trend
+        if "auc" in ms.columns and "gini" in ms.columns:
+            fig_ag = make_subplots(specs=[[{"secondary_y": True}]])
+            fig_ag.add_trace(go.Scatter(x=ms["snapshot_label"], y=ms["auc"], mode="lines+markers", name="ROC-AUC", line=dict(color="#1D4ED8", width=2.5)), secondary_y=False)
+            fig_ag.add_trace(go.Scatter(x=ms["snapshot_label"], y=ms["gini"], mode="lines+markers", name="Gini (2·AUC − 1)", line=dict(color="#0D9488", width=2.5, dash="dot")), secondary_y=True)
+            fig_ag.add_hline(y=0.5, line_dash="dash", line_color="#CBD5E1", secondary_y=False)
+            fig_ag.update_layout(title=f"05 · Segment ROC-AUC & Gini Over Time · {variable}")
+            fig_ag.update_xaxes(title_text="Snapshot")
+            fig_ag.update_yaxes(title_text="ROC-AUC", range=[0.45, 1.02], secondary_y=False)
+            fig_ag.update_yaxes(title_text="Gini", range=[-0.10, 1.04], secondary_y=True, showgrid=False)
+            figures.append(("05_auc_gini_trend", f"Segment ROC-AUC & Gini Over Time · {variable}", apply_export_plot_theme(fig_ag, 370)))
+
+            # 6. IV & Gini Combined
+            fig_ig = make_subplots(specs=[[{"secondary_y": True}]])
+            fig_ig.add_trace(go.Scatter(x=ms["snapshot_label"], y=ms["iv"], mode="lines+markers", name="IV", line=dict(color="#1D4ED8", width=2.5)), secondary_y=False)
+            fig_ig.add_trace(go.Scatter(x=ms["snapshot_label"], y=ms["gini"], mode="lines+markers", name="Gini", line=dict(color="#0D9488", width=2.5, dash="dash")), secondary_y=True)
+            fig_ig.update_layout(title=f"06 · Information Value & Gini Validation · {variable}")
+            fig_ig.update_xaxes(title_text="Snapshot")
+            fig_ig.update_yaxes(title_text="Information Value (IV)", rangemode="tozero", secondary_y=False)
+            fig_ig.update_yaxes(title_text="Gini Coefficient", range=[-0.05, 1.05], secondary_y=True, showgrid=False)
+            figures.append(("06_iv_gini_validation", f"IV & Gini Validation · {variable}", apply_export_plot_theme(fig_ig, 370)))
+
+    # 7. Segment ODR Trajectory
+    if manual_detail is not None and not manual_detail.empty:
+        md = manual_detail.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        md["snapshot_label"] = md["snapshot"].astype(str)
+        md["odr_pct"] = md["odr"] * 100
+        fig = px.line(
+            md, x="snapshot_label", y="odr_pct", color="segment", markers=True,
+            labels={"snapshot_label": "Snapshot", "odr_pct": "ODR (%)", "segment": "Segment"},
+            title=f"07 · Segment ODR Trajectory Across Snapshots · {variable}"
+        )
+        figures.append(("07_segment_odr_trajectory", f"Segment ODR Trajectory · {variable}", apply_export_plot_theme(fig, 410)))
+
+    # 8. Account Share Stability
+    if share_data is not None and not share_data.empty:
+        sd = share_data.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        sd["snapshot_label"] = sd["snapshot"].astype(str)
+        fig = px.area(
+            sd, x="snapshot_label", y="account_share", color="segment", groupnorm="fraction",
+            labels={"snapshot_label": "Snapshot", "account_share": "Account Share", "segment": "Segment"},
+            title=f"08 · Population Stability (Account Share) · {variable}"
+        )
+        fig.update_yaxes(range=[0, 1], tickformat=".0%")
+        figures.append(("08_population_account_share", f"Population Stability (Account Share) · {variable}", apply_export_plot_theme(fig, 400)))
+
+    # 9. ODR Risk Heatmap
+    if odr_pivot is not None and not odr_pivot.empty:
+        piv_str = odr_pivot.copy()
+        piv_str.columns = [str(c) for c in piv_str.columns]
+        fig = px.imshow(
+            piv_str, aspect="auto", color_continuous_scale="RdYlGn_r",
+            labels={"x": "Snapshot", "y": "Segment", "color": "ODR"},
+            title=f"09 · Segment Risk Profile Heatmap · {variable}"
+        )
+        figures.append(("09_odr_risk_heatmap", f"Segment Risk Profile Heatmap · {variable}", apply_export_plot_theme(fig, 360)))
+
+    # 10 & 11. Chi-Square Heterogeneity & -log10(p)
+    if snap_tests is not None and not snap_tests.empty:
+        st_df = snap_tests.copy()
+        st_df["snapshot_label"] = st_df["snapshot"].astype(str)
+        st_df = st_df.sort_values("snapshot_label")
+        if "critical_value_5pct" not in st_df.columns:
+            st_df["critical_value_5pct"] = st_df["degrees_freedom"].apply(lambda d: float(chi2.ppf(0.95, d)))
+
+        fig_chi = go.Figure()
+        fig_chi.add_trace(go.Scatter(x=st_df["snapshot_label"], y=st_df["chi_square"], mode="lines+markers", name="Chi-square statistic", line=dict(color="#1D4ED8", width=2.5)))
+        fig_chi.add_trace(go.Scatter(x=st_df["snapshot_label"], y=st_df["critical_value_5pct"], mode="lines", name="5% critical value", line=dict(dash="dash", color="#DC2626")))
+        fig_chi.update_layout(title=f"10 · Chi-Square Heterogeneity vs. 5% Critical Value · {variable}", xaxis_title="Snapshot", yaxis_title="Pearson χ²")
+        figures.append(("10_chi_square_trend", f"Chi-Square Heterogeneity Trend · {variable}", apply_export_plot_theme(fig_chi, 370)))
+
+        st_df["minus_log10_p"] = -np.log10(np.maximum(st_df["p_value"].astype(float), 1e-300))
+        fig_p = px.line(
+            st_df, x="snapshot_label", y="minus_log10_p", markers=True,
+            labels={"snapshot_label": "Snapshot", "minus_log10_p": "-log10(p-value)"},
+            title=f"11 · Snapshot Heterogeneity Significance (-log10 p) · {variable}"
+        )
+        fig_p.update_traces(line=dict(color="#0D9488", width=2.5))
+        fig_p.add_hline(y=-np.log10(0.05), line_dash="dash", line_color="#DC2626", annotation_text="α = 0.05")
+        figures.append(("11_chi_square_pvalue", f"Heterogeneity Significance (-log10 p) · {variable}", apply_export_plot_theme(fig_p, 370)))
+
+    # 12. ODR Dispersion Box Plot
+    if box_data is not None and not box_data.empty:
+        fig_box = go.Figure()
+        for seg_name in sorted(box_data["segment"].dropna().unique(), key=str):
+            seg_df = box_data[box_data["segment"] == seg_name].sort_values("snapshot")
+            fig_box.add_trace(go.Box(
+                name=str(seg_name),
+                y=seg_df["odr_pct"].astype(float).to_numpy(),
+                x=[str(seg_name)] * len(seg_df),
+                boxpoints="all", jitter=0.28, pointpos=0, quartilemethod="inclusive"
+            ))
+        fig_box.update_layout(title=f"12 · Snapshot ODR Dispersion by Segment · {variable}", xaxis_title="Segment", yaxis_title="Snapshot ODR (%)", showlegend=False)
+        figures.append(("12_odr_dispersion_boxplot", f"Snapshot ODR Dispersion by Segment · {variable}", apply_export_plot_theme(fig_box, 420)))
+
+    # 13. Consecutive-Segment ODR Ratio
+    if ratio_df is not None and not ratio_df.empty and ratio_summary_df is not None and not ratio_summary_df.empty:
+        fig_rat = go.Figure()
+        pair_palette = ["#1D4ED8", "#0D9488", "#D97706", "#7C3AED", "#DC2626", "#0284C7", "#65A30D", "#DB2777"]
+        for idx, sum_row in ratio_summary_df.iterrows():
+            pair_name = sum_row["segment_ratio_pair"]
+            sub_pair = ratio_df[ratio_df["segment_ratio_pair"] == pair_name].sort_values("snapshot_label")
+            color = pair_palette[idx % len(pair_palette)]
+            fig_rat.add_trace(go.Scatter(
+                x=sub_pair["snapshot_label"], y=sub_pair["odr_ratio"],
+                mode="lines+markers", name=pair_name,
+                line=dict(color=color, width=2.5), marker=dict(size=7, color=color)
+            ))
+        fig_rat.add_hline(y=1.0, line_dash="dash", line_color="#94A3B8", annotation_text="1.00x (Crossover boundary)")
+        fig_rat.update_layout(title=f"13 · Consecutive-Segment ODR Ratio Over Time · {variable}", xaxis_title="Snapshot", yaxis_title="Relative ODR Ratio (x)")
+        figures.append(("13_consecutive_odr_ratios", f"Consecutive-Segment ODR Ratio Over Time · {variable}", apply_export_plot_theme(fig_rat, 410)))
+
+    return figures
+
+
+def build_findings_markdown(variable, overview_dict, findings):
+    """Format executive findings into a clean Markdown document."""
+    lines = [
+        f"# Portfolio Segmentation Executive Findings — {variable}",
+        f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}*",
+        "",
+        "## Overview",
+        f"- **Variable:** `{variable}` ({overview_dict.get('variable_type', '')})",
+        f"- **Segmentation Rule:** {overview_dict.get('segmentation_rule_mode', '')}",
+        f"- **Snapshots Included:** {overview_dict.get('snapshots_included', 0)}",
+        f"- **Pooled IV:** {overview_dict.get('pooled_iv', np.nan):.4f}",
+        f"- **Pooled ROC-AUC:** {overview_dict.get('pooled_auc', np.nan):.4f}" if pd.notna(overview_dict.get("pooled_auc")) else "- **Pooled ROC-AUC:** N/A",
+        f"- **Pooled Gini:** {overview_dict.get('pooled_gini', np.nan):.4f}" if pd.notna(overview_dict.get("pooled_gini")) else "- **Pooled Gini:** N/A",
+        f"- **Total Observations:** {overview_dict.get('account_snapshot_observations', 0):,}",
+        f"- **Total Defaults:** {overview_dict.get('defaults_across_segment_snapshots', 0):,}",
+        "",
+        "## Key Analytical Findings",
+        ""
+    ]
+    for f in findings:
+        lines.append(f"### [{f['status']}] {f['category']} — {f['headline']}")
+        lines.append(f["detail"])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def build_html_report(variable, overview_dict, findings, figures, tables_dict):
+    """Build a self-contained, print-ready interactive HTML report with findings, tables, and all plots."""
+    badge_colors = {
+        "Strong": ("#F0FDFA", "#0D9488", "#99F6E4"),
+        "Pass": ("#F0FDFA", "#0D9488", "#99F6E4"),
+        "Moderate": ("#EFF6FF", "#1D4ED8", "#BFDBFE"),
+        "Watch": ("#FFFBEB", "#D97706", "#FDE68A"),
+        "Weak": ("#FEF2F2", "#DC2626", "#FECACA"),
+        "Review": ("#FEF2F2", "#DC2626", "#FECACA"),
+    }
+
+    findings_html = []
+    for f in findings:
+        bg, fg, bd = badge_colors.get(f["status"], ("#F1F5F9", "#475569", "#CBD5E1"))
+        findings_html.append(f"""
+        <div class="finding-card">
+          <div class="finding-head">
+            <span class="finding-cat">{html.escape(f['category'])}</span>
+            <span class="badge" style="background:{bg};color:{fg};border:1px solid {bd};">{html.escape(f['status'])}</span>
+          </div>
+          <div class="finding-title">{html.escape(f['headline'])}</div>
+          <p class="finding-detail">{html.escape(f['detail'])}</p>
+        </div>
+        """)
+
+    charts_html = []
+    for i, (_slug, _title, fig) in enumerate(figures):
+        chart_fragment = fig.to_html(
+            full_html=False,
+            include_plotlyjs="cdn" if i == 0 else False,
+            config={"responsive": True, "displaylogo": False}
+        )
+        charts_html.append(f'<div class="chart-card">{chart_fragment}</div>')
+
+    tables_html = []
+    for tbl_title, df_tbl in tables_dict.items():
+        if df_tbl is not None and not df_tbl.empty:
+            tables_html.append(
+                f'<div class="table-card"><h3>{html.escape(tbl_title)}</h3>'
+                f'{df_tbl.to_html(index=False, border=0, classes="report-table", float_format=lambda x: f"{x:.4f}")}</div>'
+            )
+
+    auc_val = f"{overview_dict['pooled_auc']:.4f}" if pd.notna(overview_dict.get("pooled_auc")) else "—"
+    gini_val = f"{overview_dict['pooled_gini']:.4f}" if pd.notna(overview_dict.get("pooled_gini")) else "—"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Portfolio Segmentation Report — {html.escape(str(variable))}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif; background: #F8FAFC; color: #1E293B; margin: 0; padding: 28px; }}
+  .container {{ max-width: 1280px; margin: 0 auto; }}
+  .hero {{ background: linear-gradient(120deg, #0B1324 0%, #162544 55%, #1E3A8A 100%); color: #fff; padding: 28px 34px; border-radius: 14px; margin-bottom: 24px; }}
+  .hero h1 {{ margin: 0 0 6px; font-size: 28px; }}
+  .hero p {{ margin: 0; color: #CBD5E1; font-size: 14px; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin-bottom: 24px; }}
+  .kpi {{ background: #fff; border: 1px solid #E2E8F0; border-radius: 11px; padding: 14px 16px; }}
+  .kpi-label {{ font-size: 11px; text-transform: uppercase; color: #64748B; font-weight: 600; letter-spacing: 0.04em; }}
+  .kpi-val {{ font-size: 22px; font-weight: 700; color: #0F172A; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, monospace; }}
+  h2 {{ font-size: 19px; color: #0F172A; border-bottom: 2px solid #E2E8F0; padding-bottom: 8px; margin: 28px 0 14px; }}
+  .finding-card {{ background: #fff; border: 1px solid #E2E8F0; border-left: 4px solid #1D4ED8; border-radius: 10px; padding: 14px 18px; margin-bottom: 12px; page-break-inside: avoid; }}
+  .finding-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }}
+  .finding-cat {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748B; letter-spacing: 0.06em; }}
+  .badge {{ font-size: 11px; font-weight: 700; padding: 2px 10px; border-radius: 999px; }}
+  .finding-title {{ font-size: 15px; font-weight: 700; color: #0F172A; margin-bottom: 4px; }}
+  .finding-detail {{ margin: 0; font-size: 13.5px; color: #475569; line-height: 1.5; }}
+  .chart-card {{ background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px; margin-bottom: 18px; page-break-inside: avoid; }}
+  .table-card {{ background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 16px; margin-bottom: 18px; overflow-x: auto; page-break-inside: avoid; }}
+  .table-card h3 {{ margin: 0 0 10px; font-size: 15px; color: #0F172A; }}
+  .report-table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+  .report-table th {{ background: #F1F5F9; color: #0F172A; text-align: left; padding: 8px 10px; border-bottom: 1px solid #CBD5E1; }}
+  .report-table td {{ padding: 7px 10px; border-bottom: 1px solid #E2E8F0; }}
+  @media print {{ body {{ background: #fff; padding: 0; }} .hero {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="hero">
+    <h1>Portfolio Segmentation Report · {html.escape(str(variable))}</h1>
+    <p>Rule Mode: {html.escape(str(overview_dict.get('segmentation_rule_mode', '')))} &nbsp;|&nbsp;
+       Variable Type: {html.escape(str(overview_dict.get('variable_type', '')))} &nbsp;|&nbsp;
+       Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}</p>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">Pooled IV</div><div class="kpi-val">{overview_dict.get('pooled_iv', 0.0):.4f}</div></div>
+    <div class="kpi"><div class="kpi-label">Pooled ROC-AUC</div><div class="kpi-val">{auc_val}</div></div>
+    <div class="kpi"><div class="kpi-label">Pooled Gini</div><div class="kpi-val">{gini_val}</div></div>
+    <div class="kpi"><div class="kpi-label">Observations</div><div class="kpi-val">{overview_dict.get('account_snapshot_observations', 0):,}</div></div>
+    <div class="kpi"><div class="kpi-label">Defaults</div><div class="kpi-val">{overview_dict.get('defaults_across_segment_snapshots', 0):,}</div></div>
+  </div>
+
+  <h2>1. Automated Governance Findings</h2>
+  {"".join(findings_html)}
+
+  <h2>2. Diagnostic Plots &amp; Visualizations</h2>
+  {"".join(charts_html)}
+
+  <h2>3. Supporting Summary Tables</h2>
+  {"".join(tables_html)}
+</div>
+</body>
+</html>"""
+
+
+def build_visual_export_bundle(variable, html_report, findings_md, figures, excel_bytes):
+    """
+    Package HTML report, Markdown findings, Excel workbook, and all plots (as PNGs if kaleido
+    is installed, otherwise standalone HTML plots) into a single ZIP archive.
+    """
+    buf = io.BytesIO()
+    png_count = 0
+    png_error = None
+    safe_var = re.sub(r"[^A-Za-z0-9._-]+", "_", str(variable))
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{safe_var}_Executive_Report.html", html_report.encode("utf-8"))
+        zf.writestr(f"{safe_var}_Executive_Findings.md", findings_md.encode("utf-8"))
+        if excel_bytes:
+            zf.writestr(f"{safe_var}_complete_analysis.xlsx", excel_bytes)
+
+        for slug, _title, fig in figures:
+            try:
+                img_bytes = fig.to_image(format="png", width=1150, height=560, scale=2)
+                zf.writestr(f"plots_png/{slug}.png", img_bytes)
+                png_count += 1
+            except Exception as exc:
+                if png_error is None:
+                    png_error = str(exc)
+                zf.writestr(
+                    f"plots_html/{slug}.html",
+                    fig.to_html(full_html=True, include_plotlyjs="cdn").encode("utf-8")
+                )
+
+    return buf.getvalue(), png_count, png_error
+
+
 # --------------------------- Header & Sidebar ---------------------------
 
 st.markdown("""
@@ -1416,14 +2027,14 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track consecutive segment ODR ratios, and export multi-sheet workbooks, plots, and findings.</div>
         </div>
       </div>
     </div>
     """, unsafe_allow_html=True)
     st.stop()
 
-# --------------------------- File Loading ---------------------------
+# --------------------------- File Loading & Optional Pre-Filter ---------------------------
 
 file_ext = uploaded.name.lower().rsplit(".", 1)[-1] if "." in uploaded.name else ""
 excel_sheet = 0
@@ -1448,7 +2059,7 @@ elif file_ext in {"csv", "tsv", "txt"}:
             text_encoding = st.selectbox("Character encoding", ["Auto-detect", "utf-8", "utf-8-sig", "cp1252", "latin1"])
 
 try:
-    data = load_portfolio_file(
+    raw_data = load_portfolio_file(
         uploaded,
         excel_sheet=excel_sheet,
         text_delimiter=text_delimiter,
@@ -1463,9 +2074,12 @@ except Exception as exc:
     st.info("Check that the file is not password-protected or corrupted and that the required reader engine is installed.")
     st.stop()
 
-if data.empty or len(data.columns) < 3:
+if raw_data.empty or len(raw_data.columns) < 3:
     st.error("Upload a non-empty dataset with at least three columns.")
     st.stop()
+
+# Optional pre-analysis input data filtering
+data, input_filter_sig = apply_optional_input_filters(raw_data)
 
 # --------------------------- 01. Dataset Overview ---------------------------
 
@@ -1475,7 +2089,7 @@ m1.metric("Observations", f"{len(data):,}")
 m2.metric("Variables", f"{len(data.columns):,}")
 m3.metric("Duplicate records", f"{data.duplicated().sum():,}")
 m4.metric("Missing cells", f"{data.isna().sum().sum():,}")
-with st.expander("Preview uploaded records (first 30 rows)", expanded=False):
+with st.expander("Preview active dataset records (first 30 rows)", expanded=False):
     st.dataframe(data.head(30), use_container_width=True, hide_index=True)
 
 # --------------------------- 02. Portfolio Configuration ---------------------------
@@ -1575,7 +2189,7 @@ with st.container(border=True):
 st.markdown(" ")
 run = st.button("Run pooled segmentation analysis", type="primary", use_container_width=True)
 config_key = (
-    uploaded.name, uploaded.size, target_col, snapshot_col, str(default_value),
+    uploaded.name, uploaded.size, input_filter_sig, target_col, snapshot_col, str(default_value),
     int(n_segments), int(min_leaf), tuple(sorted(overrides.items())),
     tuple(map(str, selected_variables)), tuple(map(str, selected_snapshots))
 )
@@ -1629,13 +2243,14 @@ if run:
         "ranking": ranking, "config": config_key
     }
     st.session_state["manual_results_by_variable"] = {}
+    st.session_state.pop("visual_export_cache", None)
     st.rerun()
 
 if "results" not in st.session_state:
     st.info("Configure your target, snapshot, and candidate variables above, then click **Run pooled segmentation analysis**.")
     st.stop()
 if st.session_state["results"]["config"] != config_key:
-    st.warning("Configuration parameters have changed since the last run. Click **Run pooled segmentation analysis** to refresh results.")
+    st.warning("Input data filters or configuration parameters have changed since the last run. Click **Run pooled segmentation analysis** to refresh results.")
     st.stop()
 
 # --------------------------- 03. Segmentation Intelligence ---------------------------
@@ -2565,10 +3180,10 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 use_container_width=True
             )
 
-# --------------------------- 04. Workbook Export ---------------------------
+# --------------------------- 04. Workbook, Visual Report & Findings Export ---------------------------
 
 st.divider()
-section("04 · Export workbooks", "Download either the deep-dive workbook for the active variable or the full multi-variable portfolio package.")
+section("04 · Export workbooks, plots & findings", "Download Excel workbooks, an interactive HTML executive report, or a ZIP bundle with high-resolution PNG images and automated governance findings.")
 
 selected_variable = analysis_variable
 selected_summary = downstream_summary[downstream_summary["variable"] == selected_variable].copy()
@@ -2644,6 +3259,7 @@ selected_overview = pd.DataFrame([{
     "default_value": str(default_value),
     "snapshot_indicator": snapshot_col,
     "snapshots_included": len(selected_snapshots),
+    "input_filter_applied": input_filter_sig[0] == "filtered",
     "segmentation_rule_mode": active_manual.get("source_label", "Manual Override") if active_manual else "Pooled CART (All Snapshots)",
     "pooled_iv": active_iv,
     "pooled_auc": active_auc,
@@ -2701,11 +3317,12 @@ with pd.ExcelWriter(output, engine="openpyxl") as writer:
     if homogeneity_rows:
         pd.DataFrame(homogeneity_rows).to_excel(writer, sheet_name="ChiSquare_Heterogeneity", index=False)
 
-exp1, exp2 = st.columns(2)
+exp1, exp2, exp3 = st.columns(3)
+
 with exp1:
     with st.container(border=True):
-        st.markdown(f"**Active Variable Deep-Dive (`{selected_variable}`)**")
-        st.caption("15 worksheets: IV/AUC/Gini trends, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR ratio stability with cutoff bands, box-plot data, and crossovers.")
+        st.markdown(f"**Active Variable Data (`{selected_variable}`)**")
+        st.caption("15-sheet Excel workbook: IV/AUC/Gini trends, segment totals, ODR matrix, account share, cut-offs, chi-square tests, consecutive ODR ratios, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
@@ -2717,8 +3334,8 @@ with exp1:
 
 with exp2:
     with st.container(border=True):
-        st.markdown("**Full Portfolio Analysis Package**")
-        st.caption("Consolidated multi-variable workbook: pooled IV/AUC/Gini leaderboard, snapshot metrics, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
+        st.markdown("**Full Portfolio Package**")
+        st.caption("Consolidated multi-variable Excel workbook: pooled IV/AUC/Gini leaderboard, snapshot metrics, segment details, cut-off mappings, crossovers, and chi-square results.")
         st.download_button(
             "Download full portfolio report (.xlsx)",
             data=output.getvalue(),
@@ -2726,6 +3343,106 @@ with exp2:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
+
+with exp3:
+    with st.container(border=True):
+        st.markdown(f"**Plots, Images & Findings (`{selected_variable}`)**")
+        st.caption("Self-contained HTML executive report + ZIP bundle with all 13 plots (high-res PNG images), automated governance findings, and Excel data.")
+
+        bundle_sig = (
+            config_key,
+            selected_variable,
+            active_manual.get("source_label") if active_manual else "pooled_cart"
+        )
+        cached_bundle = st.session_state.get("visual_export_cache")
+
+        if st.button("Generate Plots, Images & Findings", type="primary", use_container_width=True, key="gen_visual_bundle_btn"):
+            with st.spinner("Generating executive findings, interactive report, and high-res plot images..."):
+                overview_dict = selected_overview.iloc[0].to_dict()
+                exec_findings = generate_executive_findings(
+                    variable=selected_variable,
+                    var_type=overrides.get(selected_variable, ""),
+                    rule_mode=overview_dict["segmentation_rule_mode"],
+                    active_iv=active_iv,
+                    active_auc=active_auc,
+                    active_gini=active_gini,
+                    manual_summary=manual_summary,
+                    segment_summary=selected_segment_summary,
+                    share_data=share_data,
+                    overall_chi2=overall,
+                    snap_tests=selected_snapshot_tests,
+                    cross_df=selected_cross,
+                    ratio_summary_df=ratio_summary_df
+                )
+                export_figs = build_export_figures(
+                    variable=selected_variable,
+                    filtered_ranking=filtered_ranking,
+                    portfolio_odr=selected_portfolio_odr,
+                    segment_summary=selected_segment_summary,
+                    manual_summary=manual_summary,
+                    manual_detail=manual_detail,
+                    share_data=share_data,
+                    odr_pivot=selected_odr_pivot,
+                    snap_tests=selected_snapshot_tests,
+                    box_data=box_data,
+                    ratio_df=ratio_df,
+                    ratio_summary_df=ratio_summary_df
+                )
+                findings_md = build_findings_markdown(selected_variable, overview_dict, exec_findings)
+                report_tables = {
+                    "Pooled Segment Summary": selected_segment_summary,
+                    "Snapshot IV / AUC / Gini": selected_summary,
+                    "Chi-Square Heterogeneity by Snapshot": selected_snapshot_tests,
+                    "Consecutive Segment ODR Ratio Summary": ratio_summary_df,
+                    "Rank-Order Crossover Alerts": selected_cross
+                }
+                html_report = build_html_report(
+                    selected_variable, overview_dict, exec_findings, export_figs, report_tables
+                )
+                zip_bytes, png_count, png_error = build_visual_export_bundle(
+                    selected_variable, html_report, findings_md, export_figs, selected_output.getvalue()
+                )
+                st.session_state["visual_export_cache"] = {
+                    "sig": bundle_sig,
+                    "html": html_report.encode("utf-8"),
+                    "zip": zip_bytes,
+                    "png_count": png_count,
+                    "total_figs": len(export_figs),
+                    "png_error": png_error,
+                    "findings": exec_findings
+                }
+                cached_bundle = st.session_state["visual_export_cache"]
+
+        if cached_bundle and cached_bundle.get("sig") == bundle_sig:
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(selected_variable))
+            st.download_button(
+                "Download Visual Report (.html)",
+                data=cached_bundle["html"],
+                file_name=f"{safe_name}_executive_report.html",
+                mime="text/html",
+                use_container_width=True
+            )
+            st.download_button(
+                "Download All Plots, PNGs & Findings (.zip)",
+                data=cached_bundle["zip"],
+                file_name=f"{safe_name}_plots_images_findings.zip",
+                mime="application/zip",
+                use_container_width=True
+            )
+            if cached_bundle["png_count"] > 0:
+                st.success(f"Bundled {cached_bundle['png_count']}/{cached_bundle['total_figs']} high-res PNG images.")
+            else:
+                st.info("Plots saved as interactive HTML inside the ZIP. Install `kaleido` (`pip install -U kaleido`) to enable static PNG export.")
+
+# Optional live preview of generated findings right below the export cards
+cached_bundle = st.session_state.get("visual_export_cache")
+if cached_bundle and cached_bundle.get("sig") == (
+    config_key, selected_variable, active_manual.get("source_label") if active_manual else "pooled_cart"
+):
+    with st.expander(f"Preview automated executive findings · {selected_variable}", expanded=True):
+        for item in cached_bundle["findings"]:
+            st.markdown(f"**[{item['status']}] {item['category']} — {item['headline']}**")
+            st.caption(item["detail"])
 
 st.markdown("---")
 st.caption("Portfolio Segmentation Studio · Institutional Credit Risk Analytics")
