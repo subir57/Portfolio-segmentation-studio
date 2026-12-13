@@ -931,17 +931,23 @@ def styled_plot(fig, height=410):
     trace_names = [str(getattr(trace, "name", "")) for trace in fig.data]
     color_map = segment_color_map(trace_names)
     for trace in fig.data:
+        trace_type = getattr(trace, "type", "")
+        if trace_type == "heatmap":
+            continue
         trace_name = str(getattr(trace, "name", ""))
         if trace_name in color_map:
             color = color_map[trace_name]
-            if getattr(trace, "type", "") == "bar":
+            if trace_type == "bar":
                 trace.marker.color = color
-            elif getattr(trace, "type", "") == "box":
+            elif trace_type == "box":
                 trace.marker.color = color
                 trace.line.color = color
             else:
-                trace.line.color = color
-                trace.marker.color = color
+                if hasattr(trace, "line"):
+                    trace.line.color = color
+                if hasattr(trace, "marker"):
+                    trace.marker.color = color
+    is_heatmap = any(getattr(t, "type", "") == "heatmap" for t in fig.data)
     fig.update_layout(
         template="plotly_white",
         height=height,
@@ -952,7 +958,7 @@ def styled_plot(fig, height=410):
             orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
             bgcolor="rgba(255,255,255,0.85)", font=dict(size=11.5)
         ),
-        hovermode="x unified",
+        hovermode="closest" if is_heatmap else "x unified",
         hoverlabel=dict(bgcolor="#0F172A", font_size=12, font_family="JetBrains Mono, monospace", font_color="#F8FAFC"),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
