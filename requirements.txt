@@ -4,6 +4,8 @@ numpy
 scikit-learn
 scipy
 plotly
+kaleido
+python-pptx
 openpyxl
 xlrd
 pyarrow
