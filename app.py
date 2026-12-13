@@ -547,6 +547,42 @@ def fit_single_snapshot_rules(df, variable, kind, target_col, snapshot_col, ref_
         return None, pd.DataFrame(rows), unseen_cats
 
 
+def build_segment_band_lookup(mapping_df, variable, kind):
+    """
+    Build human-readable cutoff interval or category band definitions per (snapshot, segment)
+    and a representative band string per segment.
+    """
+    by_snap_seg = {}
+    overall_by_seg = {}
+    if mapping_df is None or mapping_df.empty:
+        return by_snap_seg, overall_by_seg
+
+    sub = mapping_df[mapping_df["variable"] == variable].copy()
+    if sub.empty:
+        return by_snap_seg, overall_by_seg
+
+    if kind == "continuous" and "cutoff" in sub.columns:
+        for snap, grp in sub.groupby("snapshot", dropna=False):
+            cuts = sorted(pd.to_numeric(grp["cutoff"], errors="coerce").dropna().unique().tolist())
+            n_bins = len(cuts) + 1
+            for i in range(1, n_bins + 1):
+                seg_name = f"S{i}"
+                low_str = "-∞" if i == 1 else f"{cuts[i - 2]:.6g}"
+                high_str = "+∞" if i == n_bins else f"{cuts[i - 1]:.6g}"
+                band_str = f"({low_str}, {high_str}]" if i < n_bins else f"({low_str}, +∞)"
+                by_snap_seg[(snap, seg_name)] = band_str
+                overall_by_seg.setdefault(seg_name, band_str)
+    elif "category" in sub.columns:
+        valid = sub[sub["category"].notna() & (sub["category"] != "<Missing values>")]
+        for (snap, seg), grp in valid.groupby(["snapshot", "segment"], dropna=False):
+            cats = sorted(grp["category"].astype(str).unique().tolist())
+            band_str = "[" + ", ".join(cats) + "]"
+            by_snap_seg[(snap, str(seg))] = band_str
+            overall_by_seg.setdefault(str(seg), band_str)
+
+    return by_snap_seg, overall_by_seg
+
+
 def detect_crossovers(detail, variable):
     """All-pairs ODR ordering reversals between consecutive snapshots."""
     d = detail[detail["variable"] == variable].copy()
@@ -601,14 +637,16 @@ def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
     }
 
 
-def compute_consecutive_segment_ratios(detail_for_variable):
+def compute_consecutive_segment_ratios(detail_for_variable, mapping_df=None, variable=None, kind="continuous"):
     """
     Calculate snapshot-by-snapshot relative ODR ratios between consecutive ordered
     non-missing segments oriented as Higher-ODR / Lower-ODR (e.g. if S1 > S2, computes S1 / S2;
-    if S2 > S1, computes S2 / S1), along with temporal stability metrics (mean, min, max, std_dev).
+    if S2 > S1, computes S2 / S1), enriched with segment cutoff/category band information.
     """
     if detail_for_variable.empty:
         return pd.DataFrame(), pd.DataFrame()
+
+    by_snap_seg, overall_by_seg = build_segment_band_lookup(mapping_df, variable, kind)
 
     d = detail_for_variable.copy()
     d["segment_str"] = d["segment"].astype(str)
@@ -624,7 +662,7 @@ def compute_consecutive_segment_ratios(detail_for_variable):
     piv = piv.sort_index(key=lambda idx: idx.astype(str))
 
     ratio_records = []
-    pair_order = []
+    pair_meta = []
     for seg_a, seg_b in zip(ordered_segs[:-1], ordered_segs[1:]):
         if seg_a not in piv.columns or seg_b not in piv.columns:
             continue
@@ -637,7 +675,9 @@ def compute_consecutive_segment_ratios(detail_for_variable):
             num_seg, den_seg = seg_b, seg_a
 
         pair_label = f"{num_seg} / {den_seg}"
-        pair_order.append(pair_label)
+        num_band_overall = overall_by_seg.get(num_seg, "—")
+        den_band_overall = overall_by_seg.get(den_seg, "—")
+        pair_meta.append((pair_label, num_seg, den_seg, num_band_overall, den_band_overall))
 
         for snap, row in piv.iterrows():
             odr_num = row[num_seg]
@@ -651,6 +691,8 @@ def compute_consecutive_segment_ratios(detail_for_variable):
                     "segment_ratio_pair": pair_label,
                     "numerator_segment": num_seg,
                     "denominator_segment": den_seg,
+                    "numerator_band": by_snap_seg.get((snap, num_seg), num_band_overall),
+                    "denominator_band": by_snap_seg.get((snap, den_seg), den_band_overall),
                     "numerator_odr_pct": float(odr_num) * 100.0,
                     "denominator_odr_pct": float(odr_den) * 100.0,
                     "odr_ratio": ratio_val,
@@ -662,8 +704,8 @@ def compute_consecutive_segment_ratios(detail_for_variable):
         return pd.DataFrame(), pd.DataFrame()
 
     summary_rows = []
-    for pair in pair_order:
-        sub_p = ratio_df[ratio_df["segment_ratio_pair"] == pair]["odr_ratio"].dropna()
+    for pair_label, num_seg, den_seg, num_band_overall, den_band_overall in pair_meta:
+        sub_p = ratio_df[ratio_df["segment_ratio_pair"] == pair_label]["odr_ratio"].dropna()
         if sub_p.empty:
             continue
         mean_val = float(sub_p.mean())
@@ -673,7 +715,11 @@ def compute_consecutive_segment_ratios(detail_for_variable):
         cv_val = (std_val / abs(mean_val)) if abs(mean_val) > 1e-9 else np.nan
         above_parity = int((sub_p > 1.0).sum())
         summary_rows.append({
-            "segment_ratio_pair": pair,
+            "segment_ratio_pair": pair_label,
+            "numerator_segment": num_seg,
+            "numerator_band": num_band_overall,
+            "denominator_segment": den_seg,
+            "denominator_band": den_band_overall,
             "snapshots": int(len(sub_p)),
             "mean_ratio": mean_val,
             "min_ratio": min_val,
@@ -930,6 +976,38 @@ h1, h2, h3, h4 {
   font-family: 'JetBrains Mono', monospace;
   color: var(--navy-900);
   font-size: 14px;
+}
+
+/* Band Definition Pill Banner inside Per-Pair Cards */
+.band-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  padding: 9px 13px;
+  margin: 6px 0 12px;
+  font-size: 12.5px;
+}
+.band-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.band-tag {
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.band-num { background: #FEF2F2; color: #DC2626; border: 1px solid #FECACA; }
+.band-den { background: #F0FDFA; color: #0D9488; border: 1px solid #99F6E4; }
+.band-val {
+  font-family: 'JetBrains Mono', monospace;
+  color: #1E293B;
+  font-size: 12px;
 }
 
 /* Reference Freeze Callout Box */
@@ -1619,8 +1697,6 @@ if active_manual and not active_var_detail_all.empty:
         .agg(count=("count", "sum"), defaults=("defaults", "sum"))
         .reset_index()
     )
-    pooled_seg_agg["__bad"] = pooled_seg_agg["defaults"]
-    # Exact pooled IV from aggregated counts/defaults
     n_good_tot = float((pooled_seg_agg["count"] - pooled_seg_agg["defaults"]).sum())
     n_bad_tot = float(pooled_seg_agg["defaults"].sum())
     k_bins = max(len(pooled_seg_agg), 1)
@@ -1695,7 +1771,12 @@ if not box_data.empty:
     box_data["snapshot_label"] = box_data["snapshot"].astype(str)
     box_data["odr_pct"] = box_data["odr"] * 100
 
-ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(test_detail)
+ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(
+    test_detail,
+    mapping_df=downstream_mapping,
+    variable=analysis_variable,
+    kind=overrides.get(analysis_variable, "continuous")
+)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
@@ -2327,13 +2408,16 @@ elif active_view == ANALYTICAL_VIEWS[3]:
 
     st.divider()
     st.markdown("### 4. Consecutive-segment ODR separation & temporal stability (ODR Ratio)")
-    st.caption("Tracks the relative ODR ratio between consecutive segments oriented as Higher-ODR / Lower-ODR (e.g., S1 / S2 if S1 > S2, or S2 / S1 if S2 > S1). Sustained ratios above 1.00x with low standard deviation confirm stable risk differentiation over time.")
+    st.caption("Tracks the relative ODR ratio between consecutive segments oriented as Higher-ODR / Lower-ODR (e.g., S1 / S2 if S1 > S2, or S2 / S1 if S2 > S1), showing cutoff/category bands and a dedicated snapshot table per adjacent pair.")
     if ratio_df.empty or ratio_summary_df.empty:
         st.info("At least two non-missing ordered segments with non-zero ODR across snapshots are required to compute consecutive ODR ratios.")
     else:
         ratio_fig = go.Figure()
         pair_palette = ["#1D4ED8", "#0D9488", "#D97706", "#7C3AED", "#DC2626", "#0284C7", "#65A30D", "#DB2777"]
-        for idx, pair_name in enumerate(ratio_summary_df["segment_ratio_pair"].tolist()):
+        for idx, sum_row in ratio_summary_df.iterrows():
+            pair_name = sum_row["segment_ratio_pair"]
+            num_band_lbl = sum_row["numerator_band"]
+            den_band_lbl = sum_row["denominator_band"]
             sub_pair = ratio_df[ratio_df["segment_ratio_pair"] == pair_name].sort_values("snapshot_label")
             color = pair_palette[idx % len(pair_palette)]
             custom_ratio = np.column_stack([
@@ -2351,6 +2435,8 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 customdata=custom_ratio,
                 hovertemplate=(
                     f"Ratio Pair: {pair_name}<br>"
+                    f"Numerator Band ({sum_row['numerator_segment']}): {num_band_lbl}<br>"
+                    f"Denominator Band ({sum_row['denominator_segment']}): {den_band_lbl}<br>"
                     "Snapshot: %{x}<br>"
                     "ODR Ratio: %{y:.2f}x<br>"
                     "Numerator ODR: %{customdata[0]:.2f}%<br>"
@@ -2372,34 +2458,81 @@ elif active_view == ANALYTICAL_VIEWS[3]:
         )
         styled_plot(ratio_fig, 420)
 
-        st.markdown("**Consecutive-segment ODR ratio stability summary**")
+        st.markdown("**Overall summary across all consecutive pairs**")
         st.dataframe(
-            ratio_summary_df,
+            ratio_summary_df[[
+                "segment_ratio_pair", "numerator_band", "denominator_band",
+                "snapshots", "mean_ratio", "min_ratio", "max_ratio", "std_dev", "cv", "snapshots_above_1x"
+            ]],
             hide_index=True,
             use_container_width=True,
             column_config={
-                "segment_ratio_pair": st.column_config.TextColumn("Consecutive Ratio Pair"),
+                "segment_ratio_pair": st.column_config.TextColumn("Ratio Pair"),
+                "numerator_band": st.column_config.TextColumn("Numerator Cutoff / Band"),
+                "denominator_band": st.column_config.TextColumn("Denominator Cutoff / Band"),
                 "snapshots": st.column_config.NumberColumn("Snapshots", format="%d"),
-                "mean_ratio": st.column_config.NumberColumn("Mean Ratio (x)", format="%.2f"),
-                "min_ratio": st.column_config.NumberColumn("Min Ratio (x)", format="%.2f"),
-                "max_ratio": st.column_config.NumberColumn("Max Ratio (x)", format="%.2f"),
+                "mean_ratio": st.column_config.NumberColumn("Mean (x)", format="%.2f"),
+                "min_ratio": st.column_config.NumberColumn("Min (x)", format="%.2f"),
+                "max_ratio": st.column_config.NumberColumn("Max (x)", format="%.2f"),
                 "std_dev": st.column_config.NumberColumn("Std Dev (x)", format="%.2f"),
-                "cv": st.column_config.NumberColumn("Coeff. of Variation", format="%.2f"),
+                "cv": st.column_config.NumberColumn("CV", format="%.2f"),
                 "snapshots_above_1x": st.column_config.TextColumn("Snapshots > 1.00x")
             }
         )
-        with st.expander("View snapshot-level consecutive ODR ratio table"):
-            st.dataframe(
-                ratio_df[["snapshot", "segment_ratio_pair", "numerator_odr_pct", "denominator_odr_pct", "odr_ratio", "odr_diff_pp"]]
-                .style.format({
-                    "numerator_odr_pct": "{:.2f}%",
-                    "denominator_odr_pct": "{:.2f}%",
-                    "odr_ratio": "{:.2f}x",
-                    "odr_diff_pp": "{:+.2f} pp"
-                }),
-                hide_index=True,
-                use_container_width=True
-            )
+
+        st.markdown("**Pair-by-pair snapshot breakdown & cutoff bands**")
+        for sum_row in ratio_summary_df.to_dict(orient="records"):
+            pair_name = sum_row["segment_ratio_pair"]
+            num_seg = sum_row["numerator_segment"]
+            den_seg = sum_row["denominator_segment"]
+            num_band = html.escape(str(sum_row["numerator_band"]))
+            den_band = html.escape(str(sum_row["denominator_band"]))
+            sub_pair_tbl = ratio_df[ratio_df["segment_ratio_pair"] == pair_name].sort_values("snapshot").copy()
+
+            with st.container(border=True):
+                st.markdown(f"#### Pair: `{pair_name}`")
+                st.markdown(f"""
+                <div class="band-strip">
+                  <div class="band-item">
+                    <span class="band-tag band-num">{html.escape(num_seg)} (Higher ODR)</span>
+                    <span class="band-val">{num_band}</span>
+                  </div>
+                  <div class="band-item">
+                    <span class="band-tag band-den">{html.escape(den_seg)} (Lower ODR)</span>
+                    <span class="band-val">{den_band}</span>
+                  </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+                pk1, pk2, pk3, pk4, pk5 = st.columns(5)
+                pk1.metric("Mean Ratio", f"{sum_row['mean_ratio']:.2f}x")
+                pk2.metric("Min Ratio", f"{sum_row['min_ratio']:.2f}x")
+                pk3.metric("Max Ratio", f"{sum_row['max_ratio']:.2f}x")
+                pk4.metric("Std Dev", f"{sum_row['std_dev']:.2f}x")
+                pk5.metric("Snapshots > 1.00x", sum_row["snapshots_above_1x"])
+
+                pair_display = sub_pair_tbl[[
+                    "snapshot", "numerator_band", "denominator_band",
+                    "numerator_odr_pct", "denominator_odr_pct", "odr_ratio", "odr_diff_pp"
+                ]].rename(columns={
+                    "snapshot": "Snapshot",
+                    "numerator_band": f"{num_seg} Cutoff / Band",
+                    "denominator_band": f"{den_seg} Cutoff / Band",
+                    "numerator_odr_pct": f"{num_seg} ODR",
+                    "denominator_odr_pct": f"{den_seg} ODR",
+                    "odr_ratio": f"Ratio ({pair_name})",
+                    "odr_diff_pp": "Spread (pp)"
+                })
+                st.dataframe(
+                    pair_display.style.format({
+                        f"{num_seg} ODR": "{:.2f}%",
+                        f"{den_seg} ODR": "{:.2f}%",
+                        f"Ratio ({pair_name})": "{:.2f}x",
+                        "Spread (pp)": "{:+.2f} pp"
+                    }),
+                    hide_index=True,
+                    use_container_width=True
+                )
 
     st.divider()
     st.markdown("### 5. Discriminatory power validation · IV & Gini over time")
@@ -2572,7 +2705,7 @@ exp1, exp2 = st.columns(2)
 with exp1:
     with st.container(border=True):
         st.markdown(f"**Active Variable Deep-Dive (`{selected_variable}`)**")
-        st.caption("15 worksheets: IV/AUC/Gini trends, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR ratio stability, box-plot data, and crossovers.")
+        st.caption("15 worksheets: IV/AUC/Gini trends, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR ratio stability with cutoff bands, box-plot data, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
