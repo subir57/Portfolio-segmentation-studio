@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 from sklearn.tree import DecisionTreeClassifier
 from scipy.stats import chi2_contingency, chi2
@@ -146,6 +147,38 @@ def iv_from_bins(frame, bin_col, y_col="__bad", smoothing=0.5):
     grouped["iv"] = (grouped["dist_good"] - grouped["dist_bad"]) * grouped["woe"]
     grouped["odr"] = grouped["sum"] / grouped["count"]
     return float(grouped["iv"].sum()), grouped
+
+
+def auc_gini_from_counts(counts, defaults):
+    """
+    Exact binned ROC-AUC and Gini (2*AUC - 1) when each segment is scored by its ODR.
+    Ties in segment ODR are pooled so tied segments receive midpoint trapezoidal credit.
+    """
+    cnt = np.asarray(counts, dtype=float)
+    bad = np.asarray(defaults, dtype=float)
+    valid = cnt > 0
+    cnt = cnt[valid]
+    bad = bad[valid]
+    good = cnt - bad
+
+    total_good = float(good.sum())
+    total_bad = float(bad.sum())
+    if len(cnt) < 2 or total_good <= 0 or total_bad <= 0:
+        return np.nan, np.nan
+
+    odr = bad / cnt
+    df_bins = pd.DataFrame({"odr": np.round(odr, 12), "good": good, "bad": bad})
+    df_bins = df_bins.groupby("odr", as_index=False)[["good", "bad"]].sum().sort_values("odr", ascending=True)
+
+    g_arr = df_bins["good"].to_numpy()
+    b_arr = df_bins["bad"].to_numpy()
+
+    cum_bad_below = np.cumsum(b_arr)
+    bad_above = total_bad - cum_bad_below
+
+    auc = float(np.sum(g_arr * (0.5 * b_arr + bad_above)) / (total_good * total_bad))
+    gini = 2.0 * auc - 1.0
+    return auc, gini
 
 
 def iv_strength_badge(iv_val):
@@ -298,13 +331,13 @@ def process_variable(df, variable, kind, target_col, snapshot_col, n_segments, m
         iv, iv_table = iv_from_bins(combined, "__segment")
         total_n = len(combined)
         total_bad = int(combined["__bad"].sum())
-        rows.append({
-            "variable": variable, "type": kind, "snapshot": snap,
-            "iv": iv, "segments": int(combined["__segment"].nunique()),
-            "population": total_n, "defaults": total_bad
-        })
+
+        seg_counts, seg_bads = [], []
         for seg, g in combined.groupby("__segment", dropna=False):
-            n = len(g); bad = int(g["__bad"].sum())
+            n = len(g)
+            bad = int(g["__bad"].sum())
+            seg_counts.append(n)
+            seg_bads.append(bad)
             detail_rows.append({
                 "variable": variable, "snapshot": snap, "segment": str(seg),
                 "count": n, "defaults": bad, "odr": bad / n if n else np.nan,
@@ -312,6 +345,14 @@ def process_variable(df, variable, kind, target_col, snapshot_col, n_segments, m
                 "iv_contribution": float(iv_table.loc[iv_table["__segment"] == seg, "iv"].iloc[0])
                     if not iv_table.empty and (iv_table["__segment"] == seg).any() else 0.0
             })
+
+        snap_auc, snap_gini = auc_gini_from_counts(seg_counts, seg_bads)
+        rows.append({
+            "variable": variable, "type": kind, "snapshot": snap,
+            "iv": iv, "auc": snap_auc, "gini": snap_gini,
+            "segments": int(combined["__segment"].nunique()),
+            "population": total_n, "defaults": total_bad
+        })
     return rows, detail_rows, mapping_rows
 
 
@@ -371,18 +412,26 @@ def apply_manual_snapshot_segmentation(df, variable, kind, target_col, snapshot_
     iv, iv_table = iv_from_bins(combined, "__segment")
     total_n = len(combined)
     total_bad = int(combined["__bad"].sum())
-    summary_row = {"variable": variable, "type": kind, "snapshot": snapshot_value,
-                   "iv": iv, "segments": int(combined["__segment"].nunique()),
-                   "population": total_n, "defaults": total_bad}
+
     detail_rows = []
+    seg_counts, seg_bads = [], []
     for seg, group in combined.groupby("__segment", dropna=False):
         n_obs = len(group)
         bad = int(group["__bad"].sum())
+        seg_counts.append(n_obs)
+        seg_bads.append(bad)
         contrib = iv_table.loc[iv_table["__segment"] == seg, "iv"]
         detail_rows.append({"variable": variable, "snapshot": snapshot_value, "segment": str(seg),
                             "count": n_obs, "defaults": bad, "odr": bad / n_obs if n_obs else np.nan,
                             "population_share": n_obs / total_n if total_n else np.nan,
                             "iv_contribution": float(contrib.iloc[0]) if len(contrib) else 0.0})
+
+    snap_auc, snap_gini = auc_gini_from_counts(seg_counts, seg_bads)
+    summary_row = {"variable": variable, "type": kind, "snapshot": snapshot_value,
+                   "iv": iv, "auc": snap_auc, "gini": snap_gini,
+                   "segments": int(combined["__segment"].nunique()),
+                   "population": total_n, "defaults": total_bad}
+
     if len(missing):
         mapping_rows.append({"variable": variable, "snapshot": snapshot_value,
                              "category": "<Missing values>",
@@ -474,11 +523,11 @@ def homogeneity_chi_square(detail_for_variable, snapshot_value=None):
     }
 
 
-def compute_consecutive_segment_spreads(detail_for_variable):
+def compute_consecutive_segment_ratios(detail_for_variable):
     """
-    Calculate snapshot-by-snapshot ODR differences (in percentage points) between
-    consecutive non-missing ordered segments (e.g., S2 - S1, S3 - S2), plus
-    temporal stability statistics (mean, min, max, std_dev) per pair.
+    Calculate snapshot-by-snapshot relative ODR ratios between consecutive ordered
+    non-missing segments oriented as Higher-ODR / Lower-ODR (e.g. if S1 > S2, computes S1 / S2;
+    if S2 > S1, computes S2 / S1), along with temporal stability metrics (mean, min, max, std_dev).
     """
     if detail_for_variable.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -496,35 +545,48 @@ def compute_consecutive_segment_spreads(detail_for_variable):
     piv = d.pivot_table(index="snapshot", columns="segment_str", values="odr", aggfunc="mean")
     piv = piv.sort_index(key=lambda idx: idx.astype(str))
 
-    spread_records = []
-    for s_low, s_high in zip(ordered_segs[:-1], ordered_segs[1:]):
-        if s_low not in piv.columns or s_high not in piv.columns:
+    ratio_records = []
+    pair_order = []
+    for seg_a, seg_b in zip(ordered_segs[:-1], ordered_segs[1:]):
+        if seg_a not in piv.columns or seg_b not in piv.columns:
             continue
-        pair_label = f"{s_high} − {s_low}"
+        mean_a = float(piv[seg_a].dropna().mean()) if not piv[seg_a].dropna().empty else 0.0
+        mean_b = float(piv[seg_b].dropna().mean()) if not piv[seg_b].dropna().empty else 0.0
+
+        # Orient ratio as Higher-ODR / Lower-ODR (e.g., S1/S2 if S1 > S2, else S2/S1)
+        if mean_a >= mean_b:
+            num_seg, den_seg = seg_a, seg_b
+        else:
+            num_seg, den_seg = seg_b, seg_a
+
+        pair_label = f"{num_seg} / {den_seg}"
+        pair_order.append(pair_label)
+
         for snap, row in piv.iterrows():
-            odr_low = row[s_low]
-            odr_high = row[s_high]
-            if pd.notna(odr_low) and pd.notna(odr_high):
-                diff_pp = (float(odr_high) - float(odr_low)) * 100.0
-                spread_records.append({
+            odr_num = row[num_seg]
+            odr_den = row[den_seg]
+            if pd.notna(odr_num) and pd.notna(odr_den):
+                ratio_val = (float(odr_num) / float(odr_den)) if float(odr_den) > 0 else np.nan
+                diff_pp = (float(odr_num) - float(odr_den)) * 100.0
+                ratio_records.append({
                     "snapshot": snap,
                     "snapshot_label": str(snap),
-                    "segment_pair": pair_label,
-                    "lower_segment": s_low,
-                    "higher_segment": s_high,
-                    "lower_odr_pct": float(odr_low) * 100.0,
-                    "higher_odr_pct": float(odr_high) * 100.0,
+                    "segment_ratio_pair": pair_label,
+                    "numerator_segment": num_seg,
+                    "denominator_segment": den_seg,
+                    "numerator_odr_pct": float(odr_num) * 100.0,
+                    "denominator_odr_pct": float(odr_den) * 100.0,
+                    "odr_ratio": ratio_val,
                     "odr_diff_pp": diff_pp
                 })
 
-    spread_df = pd.DataFrame(spread_records)
-    if spread_df.empty:
+    ratio_df = pd.DataFrame(ratio_records)
+    if ratio_df.empty:
         return pd.DataFrame(), pd.DataFrame()
 
     summary_rows = []
-    pair_order = [f"{s_high} − {s_low}" for s_low, s_high in zip(ordered_segs[:-1], ordered_segs[1:])]
     for pair in pair_order:
-        sub_p = spread_df[spread_df["segment_pair"] == pair]["odr_diff_pp"].dropna()
+        sub_p = ratio_df[ratio_df["segment_ratio_pair"] == pair]["odr_ratio"].dropna()
         if sub_p.empty:
             continue
         mean_val = float(sub_p.mean())
@@ -532,19 +594,19 @@ def compute_consecutive_segment_spreads(detail_for_variable):
         max_val = float(sub_p.max())
         std_val = float(sub_p.std(ddof=1)) if len(sub_p) > 1 else 0.0
         cv_val = (std_val / abs(mean_val)) if abs(mean_val) > 1e-9 else np.nan
-        same_sign = int((sub_p > 0).sum()) if mean_val >= 0 else int((sub_p < 0).sum())
+        above_parity = int((sub_p > 1.0).sum())
         summary_rows.append({
-            "segment_pair": pair,
+            "segment_ratio_pair": pair,
             "snapshots": int(len(sub_p)),
-            "mean_diff_pp": mean_val,
-            "min_diff_pp": min_val,
-            "max_diff_pp": max_val,
-            "std_dev_pp": std_val,
+            "mean_ratio": mean_val,
+            "min_ratio": min_val,
+            "max_ratio": max_val,
+            "std_dev": std_val,
             "cv": cv_val,
-            "consistent_direction_snapshots": f"{same_sign}/{len(sub_p)}"
+            "snapshots_above_1x": f"{above_parity}/{len(sub_p)}"
         })
 
-    return spread_df, pd.DataFrame(summary_rows)
+    return ratio_df, pd.DataFrame(summary_rows)
 
 
 # --------------------------- Institutional UI Theme & Helpers ---------------------------
@@ -1049,16 +1111,54 @@ def styled_plot(fig, height=410):
     st.plotly_chart(fig, use_container_width=True)
 
 
+def build_auc_gini_figure(df_series, title_text, height=370):
+    """Build dual-axis time-series chart of Segment ROC-AUC and Gini across snapshots."""
+    plot_df = df_series.sort_values("snapshot", key=lambda col: col.astype(str)).copy()
+    plot_df["snapshot_label"] = plot_df["snapshot"].astype(str)
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["auc"],
+            mode="lines+markers",
+            name="ROC-AUC",
+            line=dict(color="#1D4ED8", width=2.6),
+            marker=dict(size=7, color="#1D4ED8"),
+            hovertemplate="Snapshot: %{x}<br>AUC: %{y:.4f}<extra></extra>"
+        ),
+        secondary_y=False
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["gini"],
+            mode="lines+markers",
+            name="Gini (2·AUC − 1)",
+            line=dict(color="#0D9488", width=2.6, dash="dot"),
+            marker=dict(size=7, symbol="diamond", color="#0D9488"),
+            hovertemplate="Snapshot: %{x}<br>Gini: %{y:.4f}<extra></extra>"
+        ),
+        secondary_y=True
+    )
+    fig.add_hline(y=0.5, line_dash="dash", line_color="#CBD5E1", secondary_y=False)
+    fig.update_layout(title=title_text)
+    fig.update_xaxes(title_text="Snapshot")
+    fig.update_yaxes(title_text="ROC-AUC", range=[0.45, 1.02], secondary_y=False, gridcolor="#F1F5F9")
+    fig.update_yaxes(title_text="Gini Coefficient", range=[-0.10, 1.04], secondary_y=True, showgrid=False)
+    styled_plot(fig, height)
+
+
 # --------------------------- Header & Sidebar ---------------------------
 
 st.markdown("""
 <div class="hero">
   <div class="hero-top">
     <div class="eyebrow"><span class="eyebrow-dot"></span>Credit Risk Model Governance &amp; Analytics</div>
-    <div class="hero-chip">CART · WoE / IV · χ² Heterogeneity</div>
+    <div class="hero-chip">CART · WoE / IV · AUC &amp; Gini · χ² Heterogeneity</div>
   </div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Discover risk-differentiating candidate splits, audit Information Value stability, freeze reference-snapshot boundaries or apply expert overrides, and validate cohort heterogeneity across observation snapshots.</p>
+  <p>Discover risk-differentiating candidate splits, audit Information Value, AUC &amp; Gini stability, freeze reference-snapshot boundaries or apply expert overrides, and validate cohort heterogeneity across observation snapshots.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1114,7 +1214,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 02</div>
           <div class="onboarding-step-title">Recursive Gini Partitioning</div>
-          <div class="onboarding-step-desc">Fit optimal leaf-constrained splits per snapshot and rank predictors by Information Value.</div>
+          <div class="onboarding-step-desc">Fit optimal leaf-constrained splits per snapshot and rank predictors by IV, AUC, and Gini.</div>
         </div>
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 03</div>
@@ -1124,7 +1224,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² default-rate heterogeneity, detect rank crossovers, and export multi-sheet workbooks.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² default-rate heterogeneity, track consecutive segment ODR ratios, and export workbooks.</div>
         </div>
       </div>
     </div>
@@ -1326,6 +1426,7 @@ if run:
 
     ranking = summary.groupby(["variable", "type"], as_index=False).agg(
         mean_iv=("iv", "mean"), min_iv=("iv", "min"), max_iv=("iv", "max"),
+        mean_auc=("auc", "mean"), mean_gini=("gini", "mean"),
         snapshots_processed=("snapshot", "nunique"), average_segments=("segments", "mean")
     ).sort_values("mean_iv", ascending=False).reset_index(drop=True)
     ranking.insert(0, "rank", range(1, len(ranking) + 1))
@@ -1382,23 +1483,38 @@ with st.expander("Global result filters & active variable focus", expanded=True)
             help="Controls all variable-specific diagnostics, reference-snapshot freezes, manual overrides, statistical tests, and single-variable exports."
         )
 
+# Resolve active downstream state (frozen/manual override if applied, else auto CART)
+active_manual = st.session_state.get("manual_results_by_variable", {}).get(analysis_variable)
+if active_manual:
+    downstream_summary = active_manual["summary"]
+    downstream_detail = active_manual["detail"]
+    downstream_mapping = active_manual["mapping"]
+else:
+    downstream_summary = summary
+    downstream_detail = detail
+    downstream_mapping = mapping
+
 # Top KPI Summary Row
 top_var_row = filtered_ranking.sort_values("mean_iv", ascending=False).iloc[0]
 active_var_row = filtered_ranking[filtered_ranking["variable"] == analysis_variable].iloc[0]
-iv_label, iv_badge_cls = iv_strength_badge(active_var_row["mean_iv"])
-active_manual = st.session_state.get("manual_results_by_variable", {}).get(analysis_variable)
+active_var_downstream_sum = downstream_summary[downstream_summary["variable"] == analysis_variable]
+active_mean_iv = float(active_var_downstream_sum["iv"].mean()) if not active_var_downstream_sum.empty else active_var_row["mean_iv"]
+active_mean_auc = float(active_var_downstream_sum["auc"].mean()) if "auc" in active_var_downstream_sum.columns and not active_var_downstream_sum.empty else np.nan
+active_mean_gini = float(active_var_downstream_sum["gini"].mean()) if "gini" in active_var_downstream_sum.columns and not active_var_downstream_sum.empty else np.nan
 
+iv_label, iv_badge_cls = iv_strength_badge(active_mean_iv)
 if active_manual:
     source_label = active_manual.get("source_label", "Manual Rule Active")
     mode_badge = f'<span class="risk-badge badge-amber">{html.escape(source_label)}</span>'
 else:
     mode_badge = '<span class="risk-badge badge-neutral">Auto CART Splits</span>'
 
-a, b, c, d = st.columns(4)
+a, b, c, d, e = st.columns(5)
 a.metric("Variables in view", len(filtered_ranking))
 b.metric("Snapshots in view", filtered_summary["snapshot"].nunique())
-c.metric("Highest mean IV", f"{top_var_row['mean_iv']:.3f}")
-d.metric("Leading predictor", str(top_var_row["variable"]))
+c.metric("Active Mean IV", f"{active_mean_iv:.3f}")
+d.metric("Active Mean AUC", f"{active_mean_auc:.3f}" if pd.notna(active_mean_auc) else "—")
+e.metric("Active Mean Gini", f"{active_mean_gini:.3f}" if pd.notna(active_mean_gini) else "—")
 
 st.markdown(f"""
 <div class="context-ribbon">
@@ -1408,21 +1524,11 @@ st.markdown(f"""
     ({html.escape(str(active_var_row['type']))})
   </div>
   <div>
-    <span class="risk-badge {iv_badge_cls}">Mean IV: {active_var_row['mean_iv']:.3f} · {iv_label}</span>
+    <span class="risk-badge {iv_badge_cls}">Mean IV: {active_mean_iv:.3f} · {iv_label}</span>
     &nbsp;{mode_badge}
   </div>
 </div>
 """, unsafe_allow_html=True)
-
-# Resolve active downstream state (frozen/manual override if applied, else auto CART)
-if active_manual:
-    downstream_summary = active_manual["summary"]
-    downstream_detail = active_manual["detail"]
-    downstream_mapping = active_manual["mapping"]
-else:
-    downstream_summary = summary
-    downstream_detail = detail
-    downstream_mapping = mapping
 
 # Precompute shared downstream diagnostics so exports remain available from any sidebar view
 manual_summary = downstream_summary[downstream_summary["variable"] == analysis_variable].copy().sort_values("snapshot", key=lambda col: col.astype(str))
@@ -1458,13 +1564,23 @@ if not box_data.empty:
     box_data["snapshot_label"] = box_data["snapshot"].astype(str)
     box_data["odr_pct"] = box_data["odr"] * 100
 
-spread_df, spread_summary_df = compute_consecutive_segment_spreads(test_detail)
+ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(test_detail)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
     st.markdown("### Variable predictive power leaderboard")
-    rank_metric = st.radio("Rank variables by", ["Average IV", "Minimum IV", "Maximum IV"], horizontal=True)
-    rank_col = {"Average IV": "mean_iv", "Minimum IV": "min_iv", "Maximum IV": "max_iv"}[rank_metric]
+    rank_metric = st.radio(
+        "Rank variables by",
+        ["Average IV", "Minimum IV", "Maximum IV", "Average AUC", "Average Gini"],
+        horizontal=True
+    )
+    rank_col = {
+        "Average IV": "mean_iv",
+        "Minimum IV": "min_iv",
+        "Maximum IV": "max_iv",
+        "Average AUC": "mean_auc",
+        "Average Gini": "mean_gini"
+    }[rank_metric]
     rank_view = filtered_ranking.sort_values(rank_col, ascending=True)
     fig = px.bar(
         rank_view, x=rank_col, y="variable", color="type", orientation="h",
@@ -1472,6 +1588,8 @@ if active_view == ANALYTICAL_VIEWS[0]:
         labels={rank_col: rank_metric, "variable": ""},
         title=f"{rank_metric} across processed snapshots"
     )
+    if rank_col == "mean_auc":
+        fig.update_xaxes(range=[0.45, 1.0])
     styled_plot(fig, max(350, 56 * len(rank_view) + 100))
 
     display_ranking = filtered_ranking.sort_values(rank_col, ascending=False).copy()
@@ -1490,6 +1608,8 @@ if active_view == ANALYTICAL_VIEWS[0]:
             ),
             "min_iv": st.column_config.NumberColumn("Min IV", format="%.3f"),
             "max_iv": st.column_config.NumberColumn("Max IV", format="%.3f"),
+            "mean_auc": st.column_config.NumberColumn("Mean AUC", format="%.3f"),
+            "mean_gini": st.column_config.NumberColumn("Mean Gini", format="%.3f"),
             "snapshots_processed": st.column_config.NumberColumn("Snapshots", format="%d"),
             "average_segments": st.column_config.NumberColumn("Avg Segments", format="%.1f"),
             "predictive_power": st.column_config.TextColumn("IV Band")
@@ -1497,18 +1617,35 @@ if active_view == ANALYTICAL_VIEWS[0]:
     )
 
     st.divider()
-    st.markdown(f"### Information Value trajectory · `{analysis_variable}`")
+    st.markdown(f"### Information Value, AUC & Gini trajectory · `{analysis_variable}`")
     iv_view = filtered_summary[filtered_summary["variable"] == analysis_variable].copy()
     iv_view = iv_view.assign(snapshot_label=iv_view["snapshot"].astype(str))
-    fig2 = px.line(
-        iv_view, x="snapshot_label", y="iv", markers=True,
-        labels={"snapshot_label": "Snapshot", "iv": "Information Value"},
-        title=f"Information Value across snapshots · {analysis_variable}"
-    )
-    fig2.update_traces(name=analysis_variable, showlegend=False, line=dict(color="#1D4ED8", width=2.5))
-    styled_plot(fig2, 360)
+
+    tr1, tr2 = st.columns(2)
+    with tr1:
+        fig2 = px.line(
+            iv_view, x="snapshot_label", y="iv", markers=True,
+            labels={"snapshot_label": "Snapshot", "iv": "Information Value"},
+            title=f"Information Value across snapshots · {analysis_variable}"
+        )
+        fig2.update_traces(name=analysis_variable, showlegend=False, line=dict(color="#1D4ED8", width=2.5))
+        styled_plot(fig2, 360)
+
+    with tr2:
+        if "auc" in iv_view.columns and "gini" in iv_view.columns:
+            build_auc_gini_figure(
+                iv_view,
+                title_text=f"Segment ROC-AUC & Gini across snapshots · {analysis_variable}",
+                height=360
+            )
+        else:
+            st.info("AUC and Gini metrics are unavailable for this run.")
+
+    snap_cols = [c for c in ["snapshot", "iv", "auc", "gini", "population", "segments"] if c in iv_view.columns]
     st.dataframe(
-        iv_view[["snapshot", "iv", "population", "segments"]].sort_values("snapshot"),
+        iv_view[snap_cols].sort_values("snapshot").style.format(
+            {"iv": "{:.4f}", "auc": "{:.4f}", "gini": "{:.4f}"}
+        ),
         hide_index=True, use_container_width=True
     )
 
@@ -1894,7 +2031,17 @@ elif active_view == ANALYTICAL_VIEWS[2]:
     iv_trend.update_traces(line=dict(color="#1D4ED8", width=2.5))
     styled_plot(iv_trend, 340)
 
-    st.markdown("### 2. ODR by snapshot and segment")
+    st.markdown("### 2. Segment ROC-AUC & Gini trend across snapshots")
+    if "auc" in manual_summary.columns and "gini" in manual_summary.columns and not manual_summary.empty:
+        build_auc_gini_figure(
+            manual_summary,
+            title_text=f"Segment ROC-AUC & Gini over time · {variable}",
+            height=360
+        )
+    else:
+        st.info("AUC and Gini series are unavailable for this variable.")
+
+    st.markdown("### 3. ODR by snapshot and segment")
     odr_plot_df = manual_detail.copy()
     odr_plot_df["odr_pct"] = odr_plot_df["odr"] * 100
     odr_trend = px.line(
@@ -1904,7 +2051,7 @@ elif active_view == ANALYTICAL_VIEWS[2]:
     )
     styled_plot(odr_trend, 410)
 
-    st.markdown("### 3. Population stability · Account share by segment")
+    st.markdown("### 4. Population stability · Account share by segment")
     share_fig = px.area(
         share_data, x="snapshot_label", y="account_share", color="segment",
         groupnorm="fraction",
@@ -1915,7 +2062,7 @@ elif active_view == ANALYTICAL_VIEWS[2]:
     styled_plot(share_fig, 400)
 
     st.divider()
-    st.markdown("### 4. Snapshot-by-segment ODR matrix & heatmap")
+    st.markdown("### 5. Snapshot-by-segment ODR matrix & heatmap")
     d = downstream_detail[downstream_detail["variable"] == variable].copy()
     d["snapshot_label"] = d["snapshot"].astype(str)
     pivot = d.pivot_table(index="segment", columns="snapshot_label", values="odr", aggfunc="mean")
@@ -1933,7 +2080,7 @@ elif active_view == ANALYTICAL_VIEWS[2]:
         styled_plot(hfig, 350)
 
     st.divider()
-    st.markdown("### 5. Rank-order crossover alerts")
+    st.markdown("### 6. Rank-order crossover alerts")
     cross_active = detect_crossovers(downstream_detail, variable)
     c1, c2 = st.columns(2)
     c1.metric("Pairwise rank reversals", len(cross_active))
@@ -2066,70 +2213,77 @@ elif active_view == ANALYTICAL_VIEWS[3]:
             st.dataframe(box_data[["snapshot", "segment", "count", "defaults", "odr"]].sort_values(["segment", "snapshot"]), hide_index=True, use_container_width=True)
 
     st.divider()
-    st.markdown("### 4. Consecutive-segment ODR separation & temporal stability")
-    st.caption("Tracks the percentage-point (pp) ODR gap between adjacent ordered segments across snapshots. Sustained non-zero separation with low standard deviation demonstrates stable risk differentiation over time.")
-    if spread_df.empty or spread_summary_df.empty:
-        st.info("At least two non-missing ordered segments across snapshots are required to compute consecutive ODR spreads.")
+    st.markdown("### 4. Consecutive-segment ODR separation & temporal stability (ODR Ratio)")
+    st.caption("Tracks the relative ODR ratio between consecutive segments oriented as Higher-ODR / Lower-ODR (e.g., S1 / S2 if S1 > S2, or S2 / S1 if S2 > S1). Sustained ratios above 1.00x with low standard deviation confirm stable risk differentiation over time.")
+    if ratio_df.empty or ratio_summary_df.empty:
+        st.info("At least two non-missing ordered segments with non-zero ODR across snapshots are required to compute consecutive ODR ratios.")
     else:
-        spread_fig = go.Figure()
+        ratio_fig = go.Figure()
         pair_palette = ["#1D4ED8", "#0D9488", "#D97706", "#7C3AED", "#DC2626", "#0284C7", "#65A30D", "#DB2777"]
-        for idx, pair_name in enumerate(spread_summary_df["segment_pair"].tolist()):
-            sub_pair = spread_df[spread_df["segment_pair"] == pair_name].sort_values("snapshot_label")
+        for idx, pair_name in enumerate(ratio_summary_df["segment_ratio_pair"].tolist()):
+            sub_pair = ratio_df[ratio_df["segment_ratio_pair"] == pair_name].sort_values("snapshot_label")
             color = pair_palette[idx % len(pair_palette)]
-            custom_spread = np.column_stack([
-                sub_pair["lower_odr_pct"].to_numpy(),
-                sub_pair["higher_odr_pct"].to_numpy()
+            custom_ratio = np.column_stack([
+                sub_pair["numerator_odr_pct"].to_numpy(),
+                sub_pair["denominator_odr_pct"].to_numpy(),
+                sub_pair["odr_diff_pp"].to_numpy()
             ])
-            spread_fig.add_trace(go.Scatter(
+            ratio_fig.add_trace(go.Scatter(
                 x=sub_pair["snapshot_label"],
-                y=sub_pair["odr_diff_pp"],
+                y=sub_pair["odr_ratio"],
                 mode="lines+markers",
                 name=pair_name,
                 line=dict(color=color, width=2.5),
                 marker=dict(size=7, color=color),
-                customdata=custom_spread,
+                customdata=custom_ratio,
                 hovertemplate=(
-                    f"Pair: {pair_name}<br>"
+                    f"Ratio Pair: {pair_name}<br>"
                     "Snapshot: %{x}<br>"
-                    "ODR Spread: %{y:+.2f} pp<br>"
-                    "Lower Seg ODR: %{customdata[0]:.2f}%<br>"
-                    "Higher Seg ODR: %{customdata[1]:.2f}%<extra></extra>"
+                    "ODR Ratio: %{y:.2f}x<br>"
+                    "Numerator ODR: %{customdata[0]:.2f}%<br>"
+                    "Denominator ODR: %{customdata[1]:.2f}%<br>"
+                    "Absolute Spread: %{customdata[2]:+.2f} pp<extra></extra>"
                 )
             ))
-        spread_fig.add_hline(
-            y=0.0,
+        ratio_fig.add_hline(
+            y=1.0,
             line_dash="dash",
             line_color="#94A3B8",
-            annotation_text="0.00 pp (Zero separation / Crossover boundary)",
+            annotation_text="1.00x (Equal ODR / Crossover boundary)",
             annotation_position="bottom right"
         )
-        spread_fig.update_layout(
-            title=f"ODR difference between consecutive segments over time (pp) · {test_variable}",
+        ratio_fig.update_layout(
+            title=f"Consecutive-segment ODR ratio over time (Higher / Lower) · {test_variable}",
             xaxis_title="Snapshot",
-            yaxis_title="ODR Spread (Percentage Points)"
+            yaxis_title="Relative ODR Ratio (x)"
         )
-        styled_plot(spread_fig, 420)
+        styled_plot(ratio_fig, 420)
 
-        st.markdown("**Consecutive-segment ODR spread stability summary**")
+        st.markdown("**Consecutive-segment ODR ratio stability summary**")
         st.dataframe(
-            spread_summary_df,
+            ratio_summary_df,
             hide_index=True,
             use_container_width=True,
             column_config={
-                "segment_pair": st.column_config.TextColumn("Adjacent Segment Pair"),
+                "segment_ratio_pair": st.column_config.TextColumn("Consecutive Ratio Pair"),
                 "snapshots": st.column_config.NumberColumn("Snapshots", format="%d"),
-                "mean_diff_pp": st.column_config.NumberColumn("Mean Spread (pp)", format="%+.2f"),
-                "min_diff_pp": st.column_config.NumberColumn("Min Spread (pp)", format="%+.2f"),
-                "max_diff_pp": st.column_config.NumberColumn("Max Spread (pp)", format="%+.2f"),
-                "std_dev_pp": st.column_config.NumberColumn("Std Dev (pp)", format="%.2f"),
+                "mean_ratio": st.column_config.NumberColumn("Mean Ratio (x)", format="%.2f"),
+                "min_ratio": st.column_config.NumberColumn("Min Ratio (x)", format="%.2f"),
+                "max_ratio": st.column_config.NumberColumn("Max Ratio (x)", format="%.2f"),
+                "std_dev": st.column_config.NumberColumn("Std Dev (x)", format="%.2f"),
                 "cv": st.column_config.NumberColumn("Coeff. of Variation", format="%.2f"),
-                "consistent_direction_snapshots": st.column_config.TextColumn("Direction Stability")
+                "snapshots_above_1x": st.column_config.TextColumn("Snapshots > 1.00x")
             }
         )
-        with st.expander("View snapshot-level consecutive ODR spread table"):
+        with st.expander("View snapshot-level consecutive ODR ratio table"):
             st.dataframe(
-                spread_df[["snapshot", "segment_pair", "lower_odr_pct", "higher_odr_pct", "odr_diff_pp"]]
-                .style.format({"lower_odr_pct": "{:.2f}%", "higher_odr_pct": "{:.2f}%", "odr_diff_pp": "{:+.2f} pp"}),
+                ratio_df[["snapshot", "segment_ratio_pair", "numerator_odr_pct", "denominator_odr_pct", "odr_ratio", "odr_diff_pp"]]
+                .style.format({
+                    "numerator_odr_pct": "{:.2f}%",
+                    "denominator_odr_pct": "{:.2f}%",
+                    "odr_ratio": "{:.2f}x",
+                    "odr_diff_pp": "{:+.2f} pp"
+                }),
                 hide_index=True,
                 use_container_width=True
             )
@@ -2217,6 +2371,9 @@ selected_overview = pd.DataFrame([{
     "snapshot_indicator": snapshot_col,
     "snapshots_included": len(selected_snapshots),
     "segmentation_rule_mode": active_manual.get("source_label", "Manual Override") if active_manual else "Auto CART per Snapshot",
+    "mean_iv": float(selected_summary["iv"].mean()) if not selected_summary.empty else np.nan,
+    "mean_auc": float(selected_summary["auc"].mean()) if "auc" in selected_summary.columns and not selected_summary.empty else np.nan,
+    "mean_gini": float(selected_summary["gini"].mean()) if "gini" in selected_summary.columns and not selected_summary.empty else np.nan,
     "account_snapshot_observations": int(selected_detail["count"].sum()) if not selected_detail.empty else 0,
     "defaults_across_segment_snapshots": int(selected_detail["defaults"].sum()) if not selected_detail.empty else 0
 }])
@@ -2224,7 +2381,7 @@ selected_overview = pd.DataFrame([{
 selected_output = io.BytesIO()
 with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
     selected_overview.to_excel(writer, sheet_name="Analysis_Overview", index=False)
-    selected_summary.to_excel(writer, sheet_name="IV_Trend", index=False)
+    selected_summary.to_excel(writer, sheet_name="IV_AUC_Gini_Trend", index=False)
     selected_segment_summary.to_excel(writer, sheet_name="Overall_Segments", index=False)
     selected_detail.to_excel(writer, sheet_name="Segment_by_Snapshot", index=False)
     selected_mapping.to_excel(writer, sheet_name="Cutoffs_Category_Map", index=False)
@@ -2237,16 +2394,16 @@ with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
     (box_data[["snapshot", "segment", "count", "defaults", "odr"]] if not box_data.empty else pd.DataFrame()).to_excel(
         writer, sheet_name="Heterogeneity_BoxData", index=False
     )
-    spread_summary_df.to_excel(writer, sheet_name="Consecutive_Spread_Summary", index=False)
-    (spread_df.drop(columns=["snapshot_label"]) if not spread_df.empty else pd.DataFrame()).to_excel(
-        writer, sheet_name="Consecutive_Spread_Trend", index=False
+    ratio_summary_df.to_excel(writer, sheet_name="Consecutive_Ratio_Summary", index=False)
+    (ratio_df.drop(columns=["snapshot_label"]) if not ratio_df.empty else pd.DataFrame()).to_excel(
+        writer, sheet_name="Consecutive_Ratio_Trend", index=False
     )
     selected_cross.to_excel(writer, sheet_name="Crossover_Alerts", index=False)
 
 output = io.BytesIO()
 with pd.ExcelWriter(output, engine="openpyxl") as writer:
-    ranking.to_excel(writer, sheet_name="IV_Ranking", index=False)
-    downstream_summary.to_excel(writer, sheet_name="Snapshot_IV", index=False)
+    ranking.to_excel(writer, sheet_name="IV_AUC_Gini_Ranking", index=False)
+    downstream_summary.to_excel(writer, sheet_name="Snapshot_IV_AUC_Gini", index=False)
     downstream_detail.to_excel(writer, sheet_name="Segment_Detail", index=False)
     downstream_mapping.to_excel(writer, sheet_name="Cutoffs_Category_Map", index=False)
     cross_all = []
@@ -2274,7 +2431,7 @@ exp1, exp2 = st.columns(2)
 with exp1:
     with st.container(border=True):
         st.markdown(f"**Active Variable Deep-Dive (`{selected_variable}`)**")
-        st.caption("15 worksheets: IV trend, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR spread stability, box-plot data, and crossovers.")
+        st.caption("15 worksheets: IV/AUC/Gini trends, segment totals, snapshot ODR matrix, account share, cut-offs, chi-square heterogeneity tests, consecutive ODR ratio stability, box-plot data, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
@@ -2287,7 +2444,7 @@ with exp1:
 with exp2:
     with st.container(border=True):
         st.markdown("**Full Portfolio Analysis Package**")
-        st.caption("Consolidated multi-variable workbook: global IV leaderboard, snapshot IVs, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
+        st.caption("Consolidated multi-variable workbook: global IV/AUC/Gini leaderboard, snapshot metrics, segment details, cut-off mappings, crossovers, and chi-square heterogeneity results.")
         st.download_button(
             "Download full portfolio report (.xlsx)",
             data=output.getvalue(),
