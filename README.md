@@ -1,30 +1,47 @@
-# Portfolio Segmentation Studio
+Portfolio Segmentation Studio
 
-A Streamlit application for automated credit-risk portfolio segmentation, IV ranking, snapshot ODR monitoring, chi-square homogeneity tests, ODR box plots, crossover detection and Excel export.
+A Streamlit application for automated credit-risk portfolio segmentation, pooled IV / ROC-AUC / Gini ranking, out-of-time baseline refits, manual boundary overrides, snapshot ODR monitoring, chi-square heterogeneity tests, consecutive-segment ODR ratio analysis, crossover detection, and multi-format reporting (Excel, PowerPoint, HTML, PNG plots, and Markdown findings).
 
-## 1. Features
+1. Features
 
-- Upload CSV, TSV, TXT, Excel, SAS7BDAT, SAS XPORT, Parquet, Feather, Stata, SPSS, JSON, Pickle and RDS datasets.
-- Select default indicator and snapshot columns.
-- Choose the default class and number of non-missing segments.
-- Automatically classify candidate variables, with manual overrides.
-- Recursive binary CART segmentation for continuous variables.
-- Tree-based grouping for categorical variables.
-- Independent segmentation for each snapshot.
-- Missing observations retained in an additional `Missing` segment.
-- IV / WOE calculations with additive smoothing.
-- Variable ranking by average, minimum and maximum IV.
-- Segment-level ODR and population monitoring.
-- Pairwise ODR crossover detection.
-- Overall pooled and snapshot-wise Pearson chi-square tests.
-- One ODR box plot per segment, using snapshot ODR observations.
-- Excel workbook export.
+Multi-format ingestion: Upload CSV, TSV, TXT, Excel, SAS7BDAT, SAS XPORT, Parquet, Feather, Stata, SPSS, JSON, Pickle, and RDS datasets.
 
-## 2. Run locally
+Pre-analysis input filtering: Optional population slicing before modeling via numeric range sliders, categorical multi-selects (with explicit missing-value toggles), or custom pandas.DataFrame.query() expressions.
+
+Schema & scope controls: Select default indicator, default class, snapshot column, candidate variables, snapshots to include, maximum non-missing segments, and minimum pooled accounts per leaf.
+
+Variable classification: Automatic detection of continuous, categorical, date, identifier, constant, and exclude columns, with manual overrides.
+
+Pooled CART segmentation: Fits one unified CART decision tree per variable across all selected snapshots combined (recursive binary CART for continuous variables; ODR-ordered recursive grouping for categorical variables) and applies those unified boundaries across every snapshot.
+
+Missing-value handling: Missing observations are retained in an additional Missing segment by default, and can be merged into any existing segment via the override controls.
+
+Single-snapshot development refit & freeze: Fit CART splits exclusively on one chosen baseline snapshot and freeze those boundaries across all snapshots for strict out-of-time (OOT) validation.
+
+Manual boundary overrides: Manually edit numeric cut-off thresholds or reassign categorical values to segments across all selected snapshots.
+
+Discriminatory power & leaderboard: Additive-smoothed WoE / IV, exact binned ROC-AUC, and Gini ($2 \cdot \text{AUC} - 1$) rankings with standard credit-risk IV strength bands.
+
+Rank-order & population monitoring: Snapshot-level IV, ROC-AUC, Gini, segment ODR trajectories, stacked account-share stability, ODR risk heatmaps, snapshot risk-rank matrices, Spearman rank correlations, and pairwise ODR crossover alerts.
+
+Statistical validation: Overall pooled and snapshot-wise Pearson chi-square ($\chi^2$) heterogeneity tests (with 5% critical value and $-\log_{10}(p)$ plots), cross-snapshot ODR dispersion box plots, and consecutive-segment ODR separation ratios (Higher-ODR / Lower-ODR) with cutoff/category bands.
+
+Multi-format exports:
+
+Active-variable deep-dive Excel workbook (.xlsx, 15 worksheets).
+
+Consolidated multi-variable portfolio Excel workbook (.xlsx).
+
+16:9 Executive PowerPoint deck (.pptx) with KPI summary, automated governance findings, segment/mapping/ratio tables, and embedded high-resolution PNG charts.
+
+Self-contained, print-ready interactive HTML report (.html).
+
+Complete ZIP bundle (.zip) containing the .pptx deck, .html report, Markdown findings (.md), .xlsx workbook, and all 13 high-resolution PNG plots.
+
+2. Run locally
 
 Python 3.10 or 3.11 is recommended.
 
-```bash
 python -m venv .venv
 
 # macOS / Linux
@@ -37,74 +54,168 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 
 streamlit run app.py
-```
 
-## 3. Deploy on Streamlit Community Cloud
 
-1. Create a new GitHub repository.
-2. Upload `app.py`, `requirements.txt`, `README.md`, `.gitignore`, and `.streamlit/config.toml` to the repository root.
-3. Push / commit the files to GitHub.
-4. Open https://share.streamlit.io/ and sign in with GitHub.
-5. Select **Create app**.
-6. Select your repository, branch, and main file path `app.py`.
-7. Select **Deploy**. Streamlit Cloud installs the packages from `requirements.txt`.
+3. Deploy on Streamlit Community Cloud
 
-Every future push to the selected GitHub branch will trigger an app redeployment.
+Create a new GitHub repository.
 
-## 4. Supported input formats
+Upload app.py, requirements.txt, README.md, .gitignore, and .streamlit/config.toml to the repository root.
 
-| Format | Extensions | Reader / dependency |
-|---|---|---|
-| CSV | `.csv` | pandas |
-| Delimited text | `.tsv`, `.txt` | pandas |
-| Excel | `.xlsx`, `.xls` | openpyxl / xlrd |
-| SAS data | `.sas7bdat` | pandas `read_sas` |
-| SAS transport | `.xpt` | pandas `read_sas` |
-| Parquet | `.parquet` | pyarrow |
-| Feather | `.feather` | pyarrow |
-| Stata | `.dta` | pandas `read_stata` |
-| SPSS | `.sav`, `.zsav`, `.por` | pyreadstat |
-| JSON | `.json`, `.jsonl`, `.ndjson` | pandas |
-| Python Pickle | `.pkl`, `.pickle` | pandas |
-| R data frame | `.rds` | pyreadr |
+Push / commit the files to GitHub.
+
+Open https://share.streamlit.io/ and sign in with GitHub.
+
+Select Create app.
+
+Select your repository, branch, and main file path app.py.
+
+Select Deploy. Streamlit Cloud installs the packages from requirements.txt.
+
+Every future push to the selected GitHub branch triggers an app redeployment. If you update requirements.txt (for example, pinning kaleido==0.2.1 for static PNG export), open Manage app -> Reboot app to ensure the environment rebuilds cleanly.
+
+4. Supported input formats
+
+Format
+
+Extensions
+
+Reader / dependency
+
+CSV
+
+.csv
+
+pandas
+
+Delimited text
+
+.tsv, .txt
+
+pandas
+
+Excel
+
+.xlsx, .xls
+
+openpyxl / xlrd
+
+SAS data
+
+.sas7bdat
+
+pandas read_sas
+
+SAS transport
+
+.xpt
+
+pandas read_sas
+
+Parquet
+
+.parquet
+
+pyarrow
+
+Feather
+
+.feather
+
+pyarrow
+
+Stata
+
+.dta
+
+pandas read_stata
+
+SPSS
+
+.sav, .zsav, .por
+
+pyreadstat
+
+JSON
+
+.json, .jsonl, .ndjson
+
+pandas
+
+Python Pickle
+
+.pkl, .pickle
+
+pandas
+
+R data frame
+
+.rds
+
+pyreadr
 
 Excel workbook sheet selection and text delimiter / encoding controls are included.
 
-## 5. Expected data structure
+Export dependencies: openpyxl (Excel), python-pptx (PowerPoint deck), and kaleido==0.2.1 (headless PNG rendering for PowerPoint and ZIP exports; pinned to 0.2.1 so no external Chrome/Chromium binary is required). If kaleido is unavailable, the ZIP export automatically falls back to saving individual interactive .html plots.
+
+5. Expected data structure
 
 Each row should represent one account or observation at one snapshot.
 
 Required:
-- One binary default indicator with exactly two observed non-null classes.
-- One snapshot / time column.
-- At least one candidate segmentation variable.
+
+One binary default indicator with exactly two observed non-null classes.
+
+One snapshot / time column (date strings >95% parseable are automatically normalized to YYYY-MM-DD).
+
+At least one candidate segmentation variable.
 
 Choose which default-indicator value represents default in the app.
 
-## 6. Important methodological notes
+6. Selected-variable diagnostics & analytical views
 
-1. Continuous variables use recursive binary CART splits. Each split is selected using a depth-1 decision tree; recursive splitting continues until the requested number of non-missing segments is reached or no valid split remains.
-2. Categorical variables are ordered by category-level observed default rate within each snapshot, then grouped recursively using depth-1 CART.
-3. Segmentation is independently re-estimated within each snapshot. Therefore `S1`, `S2`, etc. are ordinal labels and may not represent the same accounts or identical cut-offs over time.
-4. The requested segment count applies to non-missing observations. The `Missing` group is an additional segment.
-5. Chi-square tests use a 2-column Good / Default contingency table across segments. P-values should be interpreted with expected cell counts in mind. Sparse cells may require exact or Monte Carlo methods.
-6. The ODR box plot is descriptive: one box per segment, built from that segment's snapshot-level ODR observations. It is not a formal inferential test of heterogeneity.
-7. The overall pooled chi-square result is descriptive when segment cut-offs are re-estimated independently by snapshot. For strict longitudinal comparison, fit cut-offs on a reference snapshot and apply fixed cut-offs to later snapshots.
-8. This is an exploratory segmentation tool, not a validated regulatory model. Production use requires independent validation, stability analysis, minimum default / good counts, governance, and review.
+After running pooled segmentation, choose one variable in Active variable for deep-dive and navigate across four views in the left sidebar:
 
-## 7. Security and data handling
+Leaderboard & Rank Consistency: Pooled IV, ROC-AUC, and Gini leaderboard across all variables; snapshot-by-snapshot IV, ROC-AUC, and Gini trends for the active variable; pooled segment totals, snapshot risk-rank matrix, adjacent-snapshot Spearman rank correlation, and ODR trajectory.
 
-- Do not upload untrusted `.pkl` / `.pickle` files: Python pickle deserialization can execute malicious code.
-- Do not commit portfolio datasets, customer information, credentials, or secrets to a public GitHub repository.
-- Streamlit Community Cloud deployment should use appropriately governed access and data handling for confidential credit-risk data.
-- Large files may exceed Streamlit's configured upload or memory limits. Consider private infrastructure and database / Parquet-backed processing for large portfolios.
+Segment Explorer & Overrides: Pooled segment bar chart (ODR, account count, or population share), unified cut-off/category mapping, snapshot-level numeric intervals, Single-Snapshot Development Refit & Freeze, and Custom Manual Overrides (including missing-value merge options).
 
+Monitoring & Crossovers: IV, ROC-AUC, Gini, and segment ODR time series, stacked population account-share stability chart, color-graded ODR risk matrix and heatmap, and pairwise rank-order crossover alerts.
 
-### Selected-variable diagnostics
-After running segmentation, choose one variable in **Select variable for snapshot IV and statistical diagnostics**.
-The snapshot IV trend and table show only that variable. The Statistical Validation tab uses the same selection and includes:
-- Overall pooled Pearson chi-square test of equal default rates across segments.
-- Snapshot-wise Pearson chi-square tests.
-- One combined box plot with a separate box for each segment, using that segment's snapshot-level ODR observations and showing all snapshot points.
+Statistical Validation:
 
-Because segmentation is independently refitted in each snapshot, segment labels (S1, S2, ...) are ordinal and may not represent stable cohorts or identical cut-offs over time. Interpret pooled chi-square and cross-snapshot box plots descriptively. For strict longitudinal inference, fit cut-offs on a reference snapshot and apply the fixed cut-offs to all snapshots.
+Overall pooled and snapshot-wise Pearson chi-square tests of equal default rates across segments (with 5% critical value and $-\log_{10}(p)$ charts).
+
+One combined ODR box plot per segment showing all snapshot ODR points.
+
+Consecutive-segment ODR ratio tracking (Higher-ODR / Lower-ODR) with cutoff/category bands, stability summary (mean, min, max, std dev, CV, snapshots > 1.00x), and pair-by-pair snapshot tables.
+
+Dual-axis IV and Gini validation over time.
+
+All overrides or single-snapshot refits applied in View 2 automatically propagate downstream to Views 3 and 4 as well as all Excel, PowerPoint, HTML, and ZIP exports.
+
+7. Important methodological notes
+
+Pooled CART splitting: Continuous variables use best-first recursive binary CART splits (depth-1 Gini trees) fitted once across all selected snapshots combined until the requested number of non-missing segments is reached or no valid split remains above min_leaf. Categorical variables are ordered by pooled ODR and grouped using the same recursive CART engine.
+
+Unified vs. out-of-time (OOT) boundaries: Because the default mode fits unified cut-offs across all selected snapshots, segment labels (S1, S2, ...) represent identical cut-offs or category bands across time. For strict out-of-time validation without look-ahead, use Single-Snapshot Development Refit & Freeze in View 2 to fit cut-offs solely on a development snapshot and apply them fixed to later snapshots.
+
+Missing values: The requested segment count applies to non-missing observations. Missing values form an additional Missing segment unless explicitly merged into another segment via the override controls.
+
+WoE / IV & Binned AUC / Gini: IV uses additive Laplace smoothing (0.5 per bin) to avoid zero-division instability. Binned ROC-AUC and Gini ($2 \cdot \text{AUC} - 1$) score each segment by its ODR, pooling tied ODRs for exact midpoint trapezoidal credit.
+
+Chi-square heterogeneity: Tests use a 2-column Good / Default contingency table across segments at $\alpha = 0.05$. P-values should be interpreted alongside expected cell counts; sparse cells ($\text{expected} < 5$) are flagged automatically and may warrant exact or Monte Carlo methods.
+
+ODR box plots & consecutive ratios: The ODR box plot is descriptive (built from snapshot-level ODR observations per segment). Consecutive-segment ODR ratios are oriented as Higher-ODR / Lower-ODR based on mean ODR, so values below 1.00x highlight snapshot-level rank inversions.
+
+Governance disclaimer: This is an exploratory segmentation and monitoring workbench, not a validated regulatory model. Production use requires independent validation, stability testing, minimum default/good count checks, governance, and formal model risk review.
+
+8. Security and data handling
+
+Do not upload untrusted .pkl / .pickle files: Python pickle deserialization can execute malicious code.
+
+Do not commit portfolio datasets, customer information, credentials, or secrets to a public GitHub repository.
+
+Streamlit Community Cloud deployment should use appropriately governed access and data handling for confidential credit-risk data.
+
+Large files may exceed Streamlit's configured upload or memory limits. Consider private infrastructure and database / Parquet-backed processing for large portfolios.
