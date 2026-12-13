@@ -741,7 +741,7 @@ h1, h2, h3, h4 {
   margin: 0;
 }
 
-/* Sidebar */
+/* Sidebar & Left-Hand Analytical View Navigation */
 [data-testid="stSidebar"] {
   background: linear-gradient(180deg, #0B1324 0%, #111C35 100%);
   border-right: 1px solid rgba(255, 255, 255, 0.08);
@@ -787,24 +787,32 @@ h1, h2, h3, h4 {
   padding: 10px;
 }
 
-/* Tabs */
-[data-testid="stTabs"] [role="tablist"] {
+/* Style Sidebar Radio as Analytical Navigation Menu */
+[data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] {
   gap: 6px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 2px;
 }
-[data-testid="stTabs"] button[role="tab"] {
-  font-family: 'Plus Jakarta Sans', sans-serif;
-  font-weight: 600;
-  font-size: 13.5px;
-  color: var(--muted);
-  border-radius: 8px 8px 0 0;
-  padding: 8px 16px;
+[data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9px;
+  padding: 9px 12px;
+  margin: 0;
+  width: 100%;
+  transition: all 0.15s ease;
+  cursor: pointer;
 }
-[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
-  color: var(--cobalt-600);
-  background: var(--cobalt-50);
-  border-bottom: 2px solid var(--cobalt-600);
+[data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label:hover {
+  background: rgba(37, 99, 235, 0.18);
+  border-color: rgba(96, 165, 250, 0.45);
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) {
+  background: linear-gradient(135deg, #1D4ED8 0%, #2563EB 100%);
+  border-color: #60A5FA;
+  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.35);
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) p {
+  color: #FFFFFF !important;
+  font-weight: 700 !important;
 }
 
 /* Inputs, Buttons, Tables & Charts */
@@ -981,6 +989,13 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+ANALYTICAL_VIEWS = [
+    "📊 Leaderboard & Rank Consistency",
+    "🎛️ Segment Explorer & Overrides",
+    "📈 Monitoring & Crossovers",
+    "🧪 Statistical Validation"
+]
+
 with st.sidebar:
     st.markdown('<div class="sidebar-brand">◈ Segmentation Studio</div><div class="sidebar-sub">RISK ANALYTICS WORKBENCH</div>', unsafe_allow_html=True)
     st.markdown("#### 01 / Portfolio Dataset")
@@ -996,6 +1011,18 @@ with st.sidebar:
     st.markdown("#### 03 / Display Preferences")
     show_heatmap = st.toggle("Show ODR risk heatmap", value=True)
     show_population = True
+
+    if "results" in st.session_state:
+        st.markdown("#### 04 / Analytical Views")
+        active_view = st.radio(
+            "Select analytical view",
+            options=ANALYTICAL_VIEWS,
+            index=0,
+            label_visibility="collapsed",
+            key="sidebar_analytical_view"
+        )
+    else:
+        active_view = ANALYTICAL_VIEWS[0]
 
 if uploaded is None:
     st.markdown("""
@@ -1234,6 +1261,7 @@ if run:
         "ranking": ranking, "config": config_key
     }
     st.session_state["manual_results_by_variable"] = {}
+    st.rerun()
 
 if "results" not in st.session_state:
     st.info("Configure your target, snapshot, and candidate variables above, then click **Run segmentation analysis**.")
@@ -1247,7 +1275,7 @@ if st.session_state["results"]["config"] != config_key:
 res = st.session_state["results"]
 summary, detail, mapping, ranking = res["summary"], res["detail"], res["mapping"], res["ranking"]
 st.divider()
-section("03 · Segmentation intelligence", "Evaluate predictive differentiation, inspect snapshot cut-offs, freeze reference boundaries, and validate statistical homogeneity.")
+section("03 · Segmentation intelligence", "Use the left-hand sidebar menu to switch between Leaderboard, Segment Explorer & Overrides, Monitoring, and Statistical Validation.")
 
 with st.expander("Global result filters & active variable focus", expanded=True):
     f1, f2, f3 = st.columns([2, 2, 2])
@@ -1302,8 +1330,9 @@ d.metric("Leading predictor", str(top_var_row["variable"]))
 st.markdown(f"""
 <div class="context-ribbon">
   <div class="context-ribbon-title">
-    Active Deep-Dive Variable: <strong>{html.escape(str(analysis_variable))}</strong>
-    &nbsp;({html.escape(str(active_var_row['type']))})
+    Active View: <strong>{html.escape(str(active_view))}</strong>
+    &nbsp;|&nbsp; Deep-Dive Variable: <strong>{html.escape(str(analysis_variable))}</strong>
+    ({html.escape(str(active_var_row['type']))})
   </div>
   <div>
     <span class="risk-badge {iv_badge_cls}">Mean IV: {active_var_row['mean_iv']:.3f} · {iv_label}</span>
@@ -1312,16 +1341,52 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# Organize analytical sections into 4 clean workspace tabs
-tab_leaderboard, tab_explorer, tab_monitoring, tab_validation = st.tabs([
-    "📊 Leaderboard & Rank Consistency",
-    "🎛️ Segment Explorer & Overrides",
-    "📈 Monitoring & Crossovers",
-    "🧪 Statistical Validation"
-])
+# Resolve active downstream state (frozen/manual override if applied, else auto CART)
+if active_manual:
+    downstream_summary = active_manual["summary"]
+    downstream_detail = active_manual["detail"]
+    downstream_mapping = active_manual["mapping"]
+else:
+    downstream_summary = summary
+    downstream_detail = detail
+    downstream_mapping = mapping
 
-# ==================== TAB 1: LEADERBOARD & RANK CONSISTENCY ====================
-with tab_leaderboard:
+# Precompute shared downstream diagnostics so exports remain available from any sidebar view
+manual_summary = downstream_summary[downstream_summary["variable"] == analysis_variable].copy().sort_values("snapshot", key=lambda col: col.astype(str))
+manual_detail = downstream_detail[downstream_detail["variable"] == analysis_variable].copy()
+manual_detail["snapshot_label"] = manual_detail["snapshot"].astype(str)
+manual_summary["snapshot_label"] = manual_summary["snapshot"].astype(str)
+
+share_data = manual_detail.copy()
+if not share_data.empty:
+    share_totals = share_data.groupby("snapshot", as_index=False)["count"].sum().rename(columns={"count": "snapshot_total"})
+    share_data = share_data.merge(share_totals, on="snapshot", how="left")
+    share_data["account_share"] = np.where(share_data["snapshot_total"] > 0, share_data["count"] / share_data["snapshot_total"], 0)
+    share_data["account_share_pct"] = share_data["account_share"] * 100
+    share_data["snapshot_label"] = share_data["snapshot"].astype(str)
+
+test_detail = downstream_detail[downstream_detail["variable"] == analysis_variable].copy()
+overall = homogeneity_chi_square(test_detail)
+snapshot_results = []
+for snap in sorted(test_detail["snapshot"].dropna().unique(), key=str):
+    result = homogeneity_chi_square(test_detail, snapshot_value=snap)
+    if result is not None:
+        snapshot_results.append({
+            "snapshot": snap, "chi_square": result["chi_square"],
+            "degrees_freedom": result["degrees_freedom"], "p_value": result["p_value"],
+            "segments_tested": result["segments_tested"], "observations": result["observations"],
+            "minimum_expected_count": result["minimum_expected_count"],
+            "expected_below_5_cells": result["expected_below_5_cells"]
+        })
+snap_tests = pd.DataFrame(snapshot_results)
+
+box_data = test_detail.copy()
+if not box_data.empty:
+    box_data["snapshot_label"] = box_data["snapshot"].astype(str)
+    box_data["odr_pct"] = box_data["odr"] * 100
+
+# ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
+if active_view == ANALYTICAL_VIEWS[0]:
     st.markdown("### Variable predictive power leaderboard")
     rank_metric = st.radio("Rank variables by", ["Average IV", "Minimum IV", "Maximum IV"], horizontal=True)
     rank_col = {"Average IV": "mean_iv", "Minimum IV": "min_iv", "Maximum IV": "max_iv"}[rank_metric]
@@ -1435,8 +1500,8 @@ with tab_leaderboard:
         )
         styled_plot(odr_fig, 440)
 
-# ==================== TAB 2: SEGMENT EXPLORER & OVERRIDES ====================
-with tab_explorer:
+# ==================== VIEW 2: SEGMENT EXPLORER & OVERRIDES ====================
+elif active_view == ANALYTICAL_VIEWS[1]:
     variable = analysis_variable
     sub = summary[summary["variable"] == variable].copy()
     variable_detail = detail[detail["variable"] == variable].copy()
@@ -1741,24 +1806,9 @@ with tab_explorer:
             except Exception as exc:
                 st.error(f"Could not apply custom adjustments: {exc}")
 
-# Resolve active downstream state (frozen/manual override if applied, else auto CART)
-active_manual = st.session_state.get("manual_results_by_variable", {}).get(analysis_variable)
-if active_manual:
-    downstream_summary = active_manual["summary"]
-    downstream_detail = active_manual["detail"]
-    downstream_mapping = active_manual["mapping"]
-else:
-    downstream_summary = summary
-    downstream_detail = detail
-    downstream_mapping = mapping
-
-# ==================== TAB 3: MONITORING & CROSSOVERS ====================
-with tab_monitoring:
+# ==================== VIEW 3: MONITORING & CROSSOVERS ====================
+elif active_view == ANALYTICAL_VIEWS[2]:
     variable = analysis_variable
-    manual_summary = downstream_summary[downstream_summary["variable"] == variable].copy().sort_values("snapshot", key=lambda col: col.astype(str))
-    manual_detail = downstream_detail[downstream_detail["variable"] == variable].copy()
-    manual_detail["snapshot_label"] = manual_detail["snapshot"].astype(str)
-    manual_summary["snapshot_label"] = manual_summary["snapshot"].astype(str)
 
     st.markdown("### 1. Information Value trend across snapshots")
     iv_trend = px.line(
@@ -1770,21 +1820,16 @@ with tab_monitoring:
     styled_plot(iv_trend, 340)
 
     st.markdown("### 2. ODR by snapshot and segment")
-    manual_detail["odr_pct"] = manual_detail["odr"] * 100
+    odr_plot_df = manual_detail.copy()
+    odr_plot_df["odr_pct"] = odr_plot_df["odr"] * 100
     odr_trend = px.line(
-        manual_detail, x="snapshot_label", y="odr_pct", color="segment", markers=True,
+        odr_plot_df, x="snapshot_label", y="odr_pct", color="segment", markers=True,
         labels={"snapshot_label": "Snapshot", "odr_pct": "ODR (%)", "segment": "Segment"},
         title=f"Segment ODR across snapshots · {variable}"
     )
     styled_plot(odr_trend, 410)
 
     st.markdown("### 3. Population stability · Account share by segment")
-    share_data = manual_detail.copy()
-    share_totals = share_data.groupby("snapshot", as_index=False)["count"].sum().rename(columns={"count": "snapshot_total"})
-    share_data = share_data.merge(share_totals, on="snapshot", how="left")
-    share_data["account_share"] = np.where(share_data["snapshot_total"] > 0, share_data["count"] / share_data["snapshot_total"], 0)
-    share_data["account_share_pct"] = share_data["account_share"] * 100
-    share_data["snapshot_label"] = share_data["snapshot"].astype(str)
     share_fig = px.area(
         share_data, x="snapshot_label", y="account_share", color="segment",
         groupnorm="fraction",
@@ -1827,14 +1872,12 @@ with tab_monitoring:
     with st.expander("View underlying snapshot-level monitoring table"):
         st.dataframe(d.drop(columns=["snapshot_label"]), hide_index=True, use_container_width=True)
 
-# ==================== TAB 4: STATISTICAL VALIDATION ====================
-with tab_validation:
+# ==================== VIEW 4: STATISTICAL VALIDATION ====================
+elif active_view == ANALYTICAL_VIEWS[3]:
     test_variable = analysis_variable
-    test_detail = downstream_detail[downstream_detail["variable"] == test_variable].copy()
 
     st.markdown("### 1. Pooled homogeneity test · Pearson chi-square")
     st.caption("Null hypothesis: default proportion is identical across all segments. Alternative: at least one segment exhibits a distinct default proportion.")
-    overall = homogeneity_chi_square(test_detail)
     if overall is None:
         st.warning("The overall chi-square test cannot be calculated: at least two populated segments and both default outcomes are required.")
     else:
@@ -1855,46 +1898,35 @@ with tab_validation:
 
     st.divider()
     st.markdown("### 2. Snapshot-wise homogeneity tracking")
-    snapshot_results = []
-    for snap in sorted(test_detail["snapshot"].dropna().unique(), key=str):
-        result = homogeneity_chi_square(test_detail, snapshot_value=snap)
-        if result is not None:
-            snapshot_results.append({
-                "snapshot": snap, "chi_square": result["chi_square"],
-                "degrees_freedom": result["degrees_freedom"], "p_value": result["p_value"],
-                "segments_tested": result["segments_tested"], "observations": result["observations"],
-                "minimum_expected_count": result["minimum_expected_count"],
-                "expected_below_5_cells": result["expected_below_5_cells"]
-            })
-    snap_tests = pd.DataFrame(snapshot_results)
     if snap_tests.empty:
         st.info("No snapshot has sufficient data to calculate a chi-square test.")
     else:
-        snap_tests["result_at_5pct"] = np.where(snap_tests["p_value"] < 0.05, "Different default rates", "No significant difference")
+        snap_tests_view = snap_tests.copy()
+        snap_tests_view["result_at_5pct"] = np.where(snap_tests_view["p_value"] < 0.05, "Different default rates", "No significant difference")
         st.dataframe(
-            snap_tests.style.format({"chi_square": "{:.3f}", "p_value": "{:.4g}", "minimum_expected_count": "{:.2f}"}),
+            snap_tests_view.style.format({"chi_square": "{:.3f}", "p_value": "{:.4g}", "minimum_expected_count": "{:.2f}"}),
             hide_index=True, use_container_width=True
         )
-        snap_tests["snapshot_label"] = snap_tests["snapshot"].astype(str)
-        snap_tests = snap_tests.sort_values("snapshot_label")
-        snap_tests["critical_value_5pct"] = snap_tests["degrees_freedom"].apply(lambda df_val: float(chi2.ppf(0.95, df_val)))
-        snap_tests["significance"] = np.where(snap_tests["chi_square"] > snap_tests["critical_value_5pct"], "Significant at 5%", "Not significant at 5%")
+        snap_tests_view["snapshot_label"] = snap_tests_view["snapshot"].astype(str)
+        snap_tests_view = snap_tests_view.sort_values("snapshot_label")
+        snap_tests_view["critical_value_5pct"] = snap_tests_view["degrees_freedom"].apply(lambda df_val: float(chi2.ppf(0.95, df_val)))
+        snap_tests_view["significance"] = np.where(snap_tests_view["chi_square"] > snap_tests_view["critical_value_5pct"], "Significant at 5%", "Not significant at 5%")
 
         ch1, ch2 = st.columns(2)
         with ch1:
             chi_fig = go.Figure()
             chi_fig.add_trace(go.Scatter(
-                x=snap_tests["snapshot_label"], y=snap_tests["chi_square"],
+                x=snap_tests_view["snapshot_label"], y=snap_tests_view["chi_square"],
                 mode="lines+markers", name="Chi-square statistic",
                 line=dict(color="#1D4ED8", width=2.5),
                 customdata=np.column_stack([
-                    snap_tests["p_value"], snap_tests["degrees_freedom"],
-                    snap_tests["observations"], snap_tests["significance"]
+                    snap_tests_view["p_value"], snap_tests_view["degrees_freedom"],
+                    snap_tests_view["observations"], snap_tests_view["significance"]
                 ]),
                 hovertemplate="Snapshot: %{x}<br>Chi-square: %{y:.3f}<br>p-value: %{customdata[0]:.4g}<br>df: %{customdata[1]}<br>Obs: %{customdata[2]:,.0f}<br>%{customdata[3]}<extra></extra>"
             ))
             chi_fig.add_trace(go.Scatter(
-                x=snap_tests["snapshot_label"], y=snap_tests["critical_value_5pct"],
+                x=snap_tests_view["snapshot_label"], y=snap_tests_view["critical_value_5pct"],
                 mode="lines", name="5% critical value",
                 line={"dash": "dash", "color": "#DC2626"},
                 hovertemplate="Snapshot: %{x}<br>5% critical value: %{y:.3f}<extra></extra>"
@@ -1906,7 +1938,7 @@ with tab_validation:
             styled_plot(chi_fig, 380)
 
         with ch2:
-            pval_plot = snap_tests.copy()
+            pval_plot = snap_tests_view.copy()
             pval_plot["minus_log10_p"] = -np.log10(np.maximum(pval_plot["p_value"].astype(float), 1e-300))
             pval_fig = px.line(
                 pval_plot, x="snapshot_label", y="minus_log10_p", markers=True,
@@ -1919,9 +1951,6 @@ with tab_validation:
 
     st.divider()
     st.markdown("### 3. Segment heterogeneity · ODR dispersion across snapshots")
-    box_data = test_detail.copy()
-    box_data["snapshot_label"] = box_data["snapshot"].astype(str)
-    box_data["odr_pct"] = box_data["odr"] * 100
     if box_data.empty:
         st.info("No segment ODR data is available for this variable.")
     else:
@@ -1962,7 +1991,7 @@ with tab_validation:
             st.dataframe(box_data[["snapshot", "segment", "count", "defaults", "odr"]].sort_values(["segment", "snapshot"]), hide_index=True, use_container_width=True)
 
     if not active_manual:
-        st.warning("Methodological note: Because auto-fitted cut-offs are re-estimated independently in each snapshot, S1/S2/etc. represent ordinal buckets rather than fixed intervals. Use **One-Click Reference-Snapshot Freeze** in the **Segment Explorer & Overrides** tab for strict longitudinal comparability.")
+        st.warning("Methodological note: Because auto-fitted cut-offs are re-estimated independently in each snapshot, S1/S2/etc. represent ordinal buckets rather than fixed intervals. Switch to **🎛️ Segment Explorer & Overrides** in the left sidebar and use **One-Click Reference-Snapshot Freeze** for strict longitudinal comparability.")
 
 # --------------------------- 04. Workbook Export ---------------------------
 
