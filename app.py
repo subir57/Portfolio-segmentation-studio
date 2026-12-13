@@ -887,7 +887,6 @@ def compute_hhi_over_snapshots(detail_for_variable):
     if not hhi_df.empty:
         hhi_df = hhi_df.sort_values("snapshot", key=lambda col: col.astype(str)).reset_index(drop=True)
 
-    # Pooled HHI across all snapshots combined
     pooled_counts = d.groupby("segment", dropna=False)["count"].sum()
     pooled_counts = pooled_counts[pooled_counts > 0]
     pooled_n = float(pooled_counts.sum())
@@ -905,6 +904,73 @@ def compute_hhi_over_snapshots(detail_for_variable):
         }
 
     return hhi_df, overall_hhi
+
+
+def compute_psi_over_snapshots(detail_for_variable, base_snapshot=None, eps=1e-4):
+    """
+    Calculate Population Stability Index (PSI) for every snapshot against a chosen
+    baseline snapshot (defaults to the last snapshot in sorted order).
+    Returns (psi_summary_df, psi_segment_detail_df, resolved_base_snapshot).
+    """
+    if detail_for_variable is None or detail_for_variable.empty:
+        return pd.DataFrame(), pd.DataFrame(), None
+
+    d = detail_for_variable.copy()
+    snaps = sorted(d["snapshot"].dropna().unique(), key=str)
+    if len(snaps) < 2:
+        return pd.DataFrame(), pd.DataFrame(), snaps[0] if snaps else None
+
+    if base_snapshot is None or base_snapshot not in snaps:
+        base_snapshot = snaps[-1]  # Default to last snapshot
+
+    piv = d.pivot_table(index="snapshot", columns="segment", values="count", aggfunc="sum", fill_value=0.0)
+    piv = piv.reindex(snaps)
+    row_totals = piv.sum(axis=1)
+    shares = piv.div(row_totals.replace(0, np.nan), axis=0).fillna(0.0)
+
+    base_shares = shares.loc[base_snapshot]
+    summary_rows = []
+    detail_rows = []
+
+    for snap in snaps:
+        curr_shares = shares.loc[snap]
+        snap_psi = 0.0
+        for seg in shares.columns:
+            p_base = float(base_shares[seg])
+            p_curr = float(curr_shares[seg])
+            p_b_adj = max(p_base, eps)
+            p_c_adj = max(p_curr, eps)
+            contrib = 0.0 if snap == base_snapshot else (p_c_adj - p_b_adj) * math.log(p_c_adj / p_b_adj)
+            snap_psi += contrib
+            detail_rows.append({
+                "snapshot": snap,
+                "base_snapshot": base_snapshot,
+                "segment": str(seg),
+                "base_share": p_base,
+                "snapshot_share": p_curr,
+                "share_diff_pp": (p_curr - p_base) * 100.0,
+                "psi_contribution": contrib
+            })
+
+        if snap == base_snapshot:
+            status = "Baseline"
+        elif snap_psi < 0.10:
+            status = "Stable (<0.10)"
+        elif snap_psi < 0.25:
+            status = "Moderate Shift (0.10–0.25)"
+        else:
+            status = "Significant Shift (≥0.25)"
+
+        summary_rows.append({
+            "snapshot": snap,
+            "snapshot_label": str(snap),
+            "base_snapshot": base_snapshot,
+            "population": int(row_totals.loc[snap]),
+            "psi": float(snap_psi),
+            "status": status
+        })
+
+    return pd.DataFrame(summary_rows), pd.DataFrame(detail_rows), base_snapshot
 
 
 # --------------------------- Institutional UI Theme & Helpers ---------------------------
@@ -1558,6 +1624,54 @@ def build_hhi_figure(hhi_df, title_text, height=380):
     styled_plot(fig, height)
 
 
+def build_psi_figure(psi_df, base_snapshot, title_text, height=380):
+    """Build PSI time-series plot with standard 0.10 and 0.25 stability thresholds."""
+    plot_df = psi_df.sort_values("snapshot", key=lambda col: col.astype(str)).copy()
+    plot_df["snapshot_label"] = plot_df["snapshot"].astype(str)
+
+    marker_colors = [
+        "#64748B" if s == base_snapshot else (
+            "#DC2626" if val >= 0.25 else ("#D97706" if val >= 0.10 else "#0D9488")
+        )
+        for s, val in zip(plot_df["snapshot"], plot_df["psi"])
+    ]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["snapshot_label"],
+            y=plot_df["psi"],
+            mode="lines+markers",
+            name="PSI vs. Baseline",
+            line=dict(color="#1D4ED8", width=2.6),
+            marker=dict(size=9, color=marker_colors, line=dict(width=1.5, color="#FFFFFF")),
+            customdata=np.column_stack([plot_df["status"], plot_df["population"]]),
+            hovertemplate=(
+                "Snapshot: %{x}<br>"
+                "PSI: %{y:.4f}<br>"
+                "Status: %{customdata[0]}<br>"
+                "Population: %{customdata[1]:,}<extra></extra>"
+            )
+        )
+    )
+    fig.add_hline(
+        y=0.10, line_dash="dash", line_color="#D97706",
+        annotation_text="0.10 (Moderate shift)", annotation_position="top left"
+    )
+    fig.add_hline(
+        y=0.25, line_dash="dash", line_color="#DC2626",
+        annotation_text="0.25 (Significant shift)", annotation_position="top left"
+    )
+    fig.update_layout(
+        title=title_text,
+        xaxis_title=f"Snapshot (Baseline: {base_snapshot})",
+        yaxis_title="Population Stability Index (PSI)"
+    )
+    y_max = max(float(plot_df["psi"].max()) * 1.18, 0.30) if not plot_df.empty else 0.30
+    fig.update_yaxes(range=[0, y_max])
+    styled_plot(fig, height)
+
+
 # --------------------------- Visual Report, Image, Deck & Findings Export ---------------------------
 
 def apply_export_plot_theme(fig, height=410):
@@ -1604,7 +1718,8 @@ def apply_export_plot_theme(fig, height=410):
 def generate_executive_findings(
     variable, var_type, rule_mode, active_iv, active_auc, active_gini,
     manual_summary, segment_summary, share_data, overall_chi2,
-    snap_tests, cross_df, ratio_summary_df, hhi_df=None, overall_hhi=None
+    snap_tests, cross_df, ratio_summary_df, hhi_df=None, overall_hhi=None,
+    psi_df=None, psi_base_snapshot=None
 ):
     """Generate structured, data-driven credit risk governance findings."""
     findings = []
@@ -1689,49 +1804,23 @@ def generate_executive_findings(
             )
         })
 
-    # 5. Population Distribution & Stability
-    if segment_summary is not None and not segment_summary.empty:
-        largest = segment_summary.sort_values("account_share", ascending=False).iloc[0]
-        smallest = segment_summary.sort_values("account_share", ascending=True).iloc[0]
-        max_shift_txt = ""
-        if share_data is not None and not share_data.empty:
-            piv_sh = share_data.pivot_table(index="snapshot", columns="segment", values="account_share_pct", aggfunc="mean").sort_index(key=lambda i: i.astype(str))
-            if len(piv_sh) >= 2:
-                max_shift = float(piv_sh.diff().abs().max().max())
-                max_shift_txt = f" Maximum single-period segment share shift is {max_shift:.2f} pp."
-        findings.append({
-            "category": "Population Distribution",
-            "status": "Watch" if largest["account_share"] > 0.70 or smallest["account_share"] < 0.02 else "Pass",
-            "headline": (
-                f"Segment shares range from {smallest['account_share']:.1%} ({smallest['segment']}) "
-                f"to {largest['account_share']:.1%} ({largest['segment']})"
-            ),
-            "detail": (
-                f"Highest-risk segment ODR is {segment_summary['odr'].max():.2%} vs. lowest-risk segment ODR of "
-                f"{segment_summary['odr'].min():.2%}.{max_shift_txt}"
-            )
-        })
-
-    # 6. Population Concentration (HHI & Normalized HHI)
+    # 5. Population Concentration (HHI & Normalized HHI)
     if overall_hhi is not None:
         p_hhi = overall_hhi["hhi"]
         p_nhhi = overall_hhi["normalized_hhi"]
         nhhi_txt = f"{p_nhhi:.4f}" if pd.notna(p_nhhi) else "N/A"
-
         if pd.notna(p_nhhi) and p_nhhi >= 0.40:
             hhi_status = "Review"
         elif pd.notna(p_nhhi) and p_nhhi >= 0.25:
             hhi_status = "Watch"
         else:
             hhi_status = "Pass"
-
         snap_hhi_txt = ""
         if hhi_df is not None and not hhi_df.empty and hhi_df["normalized_hhi"].notna().any():
             snap_hhi_txt = (
                 f" Snapshot Normalized HHI ranged from {hhi_df['normalized_hhi'].min():.4f} "
                 f"to {hhi_df['normalized_hhi'].max():.4f} (mean HHI {hhi_df['hhi'].mean():.4f})."
             )
-
         findings.append({
             "category": "Population Concentration (HHI)",
             "status": hhi_status,
@@ -1742,13 +1831,32 @@ def generate_executive_findings(
             )
         })
 
+    # 6. Population Stability Index (PSI)
+    if psi_df is not None and not psi_df.empty and psi_base_snapshot is not None:
+        non_base = psi_df[psi_df["snapshot"] != psi_base_snapshot]
+        if not non_base.empty:
+            max_psi = float(non_base["psi"].max())
+            mean_psi = float(non_base["psi"].mean())
+            sig_cnt = int((non_base["psi"] >= 0.25).sum())
+            psi_status = "Review" if max_psi >= 0.25 else ("Watch" if max_psi >= 0.10 else "Pass")
+            findings.append({
+                "category": "Population Stability (PSI)",
+                "status": psi_status,
+                "headline": f"Max PSI of {max_psi:.4f} and mean PSI of {mean_psi:.4f} vs. baseline '{psi_base_snapshot}'",
+                "detail": (
+                    f"{sig_cnt}/{len(non_base)} comparison snapshots exceeded the 0.25 significant-shift threshold "
+                    f"relative to baseline snapshot '{psi_base_snapshot}'."
+                )
+            })
+
     return findings
 
 
 def build_export_figures(
     variable, filtered_ranking, portfolio_odr, segment_summary,
     manual_summary, manual_detail, share_data, odr_pivot,
-    snap_tests, box_data, ratio_df, ratio_summary_df, hhi_df=None
+    snap_tests, box_data, ratio_df, ratio_summary_df,
+    hhi_df=None, psi_df=None, psi_base_snapshot=None
 ):
     """Build all styled Plotly figures for the active variable export."""
     figures = []
@@ -1923,6 +2031,25 @@ def build_export_figures(
         fig_hhi.update_layout(title=f"14 · Population Concentration (HHI & Normalized HHI) · {variable}", xaxis_title="Snapshot", yaxis_title="Concentration Index (0–1)")
         fig_hhi.update_yaxes(range=[0, 1.05])
         figures.append(("14_population_hhi_trend", f"Population Concentration (HHI & Normalized HHI) · {variable}", apply_export_plot_theme(fig_hhi, 370)))
+
+    # 15. Population Stability Index (PSI)
+    if psi_df is not None and not psi_df.empty:
+        pdf = psi_df.sort_values("snapshot", key=lambda c: c.astype(str)).copy()
+        pdf["snapshot_label"] = pdf["snapshot"].astype(str)
+        fig_psi = go.Figure()
+        fig_psi.add_trace(go.Scatter(
+            x=pdf["snapshot_label"], y=pdf["psi"], mode="lines+markers",
+            name="PSI vs. Baseline", line=dict(color="#1D4ED8", width=2.5), marker=dict(size=7)
+        ))
+        fig_psi.add_hline(y=0.10, line_dash="dash", line_color="#D97706", annotation_text="0.10 (Moderate)")
+        fig_psi.add_hline(y=0.25, line_dash="dash", line_color="#DC2626", annotation_text="0.25 (Significant)")
+        fig_psi.update_layout(
+            title=f"15 · Population Stability Index (PSI vs. {psi_base_snapshot}) · {variable}",
+            xaxis_title=f"Snapshot (Baseline: {psi_base_snapshot})",
+            yaxis_title="PSI"
+        )
+        fig_psi.update_yaxes(range=[0, max(float(pdf["psi"].max()) * 1.18, 0.30)])
+        figures.append(("15_population_psi_trend", f"Population Stability Index (PSI) · {variable}", apply_export_plot_theme(fig_psi, 370)))
 
     return figures
 
@@ -2101,14 +2228,16 @@ def build_pptx_report(
     segment_summary=None,
     mapping_df=None,
     ratio_summary_df=None,
-    hhi_df=None
+    hhi_df=None,
+    psi_df=None,
+    psi_base_snapshot=None
 ):
     """
     Build a 16:9 executive PowerPoint (.pptx) deck with a title slide,
     KPI & automated governance findings slide, pooled segment table slide,
     cut-off/category mapping slide, consecutive ODR ratio summary slide,
-    HHI concentration summary slide, and one full-bleed chart slide per
-    Plotly figure (rendered as PNG via kaleido).
+    HHI concentration slide, PSI stability slide, and one full-bleed chart
+    slide per Plotly figure (rendered as PNG via kaleido).
     """
     try:
         from pptx import Presentation
@@ -2437,7 +2566,28 @@ def build_pptx_report(
             max_rows=14
         )
 
-    # ---------------- Slide 7+: Diagnostic Chart Slides ----------------
+    # ---------------- Slide 7: Population Stability Index (PSI) ----------------
+    if psi_df is not None and not psi_df.empty:
+        psi_rows = [
+            [
+                str(r.snapshot),
+                str(r.base_snapshot),
+                f"{int(r.population):,}",
+                f"{r.psi:.4f}",
+                str(r.status)
+            ]
+            for r in psi_df[["snapshot", "base_snapshot", "population", "psi", "status"]].itertuples(index=False)
+        ]
+        add_styled_table_slide(
+            title_text=f"Population Stability Index (PSI) · {variable}",
+            subtitle_text=f"Segment population drift vs. baseline snapshot '{psi_base_snapshot}' (<0.10 Stable, 0.10–0.25 Watch, ≥0.25 Review)",
+            headers=["Snapshot", "Baseline Snapshot", "Population", "PSI", "Stability Status"],
+            rows_data=psi_rows,
+            font_size=10.0,
+            max_rows=14
+        )
+
+    # ---------------- Slide 8+: Diagnostic Chart Slides ----------------
     embedded_charts = 0
     for _slug, chart_title, fig in figures:
         slide = prs.slides.add_slide(blank_layout)
@@ -2465,10 +2615,10 @@ st.markdown("""
 <div class="hero">
   <div class="hero-top">
     <div class="eyebrow"><span class="eyebrow-dot"></span>Credit Risk Model Governance &amp; Analytics</div>
-    <div class="hero-chip">Pooled CART · WoE / IV · AUC &amp; Gini · χ² &amp; HHI</div>
+    <div class="hero-chip">Pooled CART · WoE / IV · AUC &amp; Gini · χ² · HHI · PSI</div>
   </div>
   <h1>Portfolio Segmentation Studio</h1>
-  <p>Fit pooled decision-tree splits across all selected snapshots to obtain unified IV, AUC &amp; Gini rankings, apply expert overrides or single-snapshot refits, and validate cohort heterogeneity and concentration over time.</p>
+  <p>Fit pooled decision-tree splits across all selected snapshots to obtain unified IV, AUC &amp; Gini rankings, apply expert overrides or single-snapshot refits, and validate cohort heterogeneity, concentration, and population stability over time.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -2534,7 +2684,7 @@ if uploaded is None:
         <div class="onboarding-step">
           <div class="onboarding-step-num">STEP 04</div>
           <div class="onboarding-step-title">Statistical Audit &amp; Export</div>
-          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track HHI concentration &amp; ODR ratios, and export workbooks, PowerPoint decks, plots, and findings.</div>
+          <div class="onboarding-step-desc">Test Pearson χ² heterogeneity, track HHI concentration, PSI drift &amp; ODR ratios, and export workbooks, PowerPoint decks, plots, and findings.</div>
         </div>
       </div>
     </div>
@@ -2901,6 +3051,19 @@ ratio_df, ratio_summary_df = compute_consecutive_segment_ratios(
 )
 
 hhi_df, overall_hhi = compute_hhi_over_snapshots(test_detail)
+
+psi_snaps = sorted(test_detail["snapshot"].dropna().unique(), key=str)
+psi_base_key = f"psi_base_snapshot_{analysis_variable}"
+if psi_snaps:
+    if psi_base_key not in st.session_state or st.session_state[psi_base_key] not in psi_snaps:
+        st.session_state[psi_base_key] = psi_snaps[-1]  # Default to last snapshot
+    selected_psi_base = st.session_state[psi_base_key]
+else:
+    selected_psi_base = None
+
+psi_df, psi_detail_df, psi_base_snapshot = compute_psi_over_snapshots(
+    test_detail, base_snapshot=selected_psi_base
+)
 
 # ==================== VIEW 1: LEADERBOARD & RANK CONSISTENCY ====================
 if active_view == ANALYTICAL_VIEWS[0]:
@@ -3728,6 +3891,66 @@ elif active_view == ANALYTICAL_VIEWS[3]:
                 use_container_width=True
             )
 
+    st.divider()
+    st.markdown("### 7. Population Stability Index (PSI) across snapshots")
+    st.caption(
+        "Measures segment population drift relative to a user-selected baseline snapshot "
+        "(defaults to the last snapshot): "
+        "$\\text{PSI} = \\sum (p_{i,t} - p_{i,\\text{base}}) \\ln(p_{i,t} / p_{i,\\text{base}})$. "
+        "Benchmarks: < 0.10 Stable, 0.10–0.25 Moderate Shift, ≥ 0.25 Significant Shift."
+    )
+    if len(psi_snaps) < 2 or psi_df.empty:
+        st.info("At least two snapshots are required to compute Population Stability Index (PSI).")
+    else:
+        psi_ctrl_col, _ = st.columns([2, 3])
+        with psi_ctrl_col:
+            chosen_base = st.selectbox(
+                "Baseline snapshot for PSI (default: last snapshot)",
+                options=psi_snaps,
+                format_func=str,
+                key=psi_base_key
+            )
+        if chosen_base != psi_base_snapshot:
+            psi_df, psi_detail_df, psi_base_snapshot = compute_psi_over_snapshots(
+                test_detail, base_snapshot=chosen_base
+            )
+
+        non_base_psi = psi_df[psi_df["snapshot"] != psi_base_snapshot]["psi"]
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Baseline Snapshot", str(psi_base_snapshot))
+        p2.metric("Mean PSI", f"{non_base_psi.mean():.4f}" if not non_base_psi.empty else "0.0000")
+        p3.metric("Max PSI", f"{non_base_psi.max():.4f}" if not non_base_psi.empty else "0.0000")
+        p4.metric(
+            "Snapshots ≥ 0.25",
+            f"{int((non_base_psi >= 0.25).sum())}/{len(non_base_psi)}" if not non_base_psi.empty else "0/0"
+        )
+
+        build_psi_figure(
+            psi_df,
+            base_snapshot=psi_base_snapshot,
+            title_text=f"Population Stability Index (PSI) vs. {psi_base_snapshot} · {test_variable}",
+            height=380
+        )
+
+        with st.expander("View snapshot-level PSI summary & segment contributions"):
+            st.dataframe(
+                psi_df[["snapshot", "base_snapshot", "population", "psi", "status"]].style.format({"psi": "{:.4f}"}),
+                hide_index=True,
+                use_container_width=True
+            )
+            if not psi_detail_df.empty:
+                st.markdown("**Segment-level PSI breakdown**")
+                st.dataframe(
+                    psi_detail_df.style.format({
+                        "base_share": "{:.2%}",
+                        "snapshot_share": "{:.2%}",
+                        "share_diff_pp": "{:+.2f} pp",
+                        "psi_contribution": "{:.4f}"
+                    }),
+                    hide_index=True,
+                    use_container_width=True
+                )
+
 # --------------------------- 04. Workbook, Visual Report, Deck & Findings Export ---------------------------
 
 st.divider()
@@ -3800,6 +4023,8 @@ if not selected_portfolio_source.empty:
         selected_portfolio_odr["defaults"] / selected_portfolio_odr["observations"]
     )
 
+non_base_psi_export = psi_df[psi_df["snapshot"] != psi_base_snapshot]["psi"] if not psi_df.empty else pd.Series(dtype=float)
+
 selected_overview = pd.DataFrame([{
     "selected_variable": selected_variable,
     "variable_type": overrides.get(selected_variable, ""),
@@ -3814,6 +4039,8 @@ selected_overview = pd.DataFrame([{
     "pooled_gini": active_gini,
     "pooled_hhi": overall_hhi["hhi"] if overall_hhi else np.nan,
     "pooled_normalized_hhi": overall_hhi["normalized_hhi"] if overall_hhi else np.nan,
+    "psi_baseline_snapshot": str(psi_base_snapshot) if psi_base_snapshot is not None else "",
+    "max_psi": float(non_base_psi_export.max()) if not non_base_psi_export.empty else np.nan,
     "account_snapshot_observations": int(selected_detail["count"].sum()) if not selected_detail.empty else 0,
     "defaults_across_segment_snapshots": int(selected_detail["defaults"].sum()) if not selected_detail.empty else 0
 }])
@@ -3829,6 +4056,12 @@ with pd.ExcelWriter(selected_output, engine="openpyxl") as writer:
     selected_share_export.to_excel(writer, sheet_name="Account_Share", index=False)
     (hhi_df.drop(columns=["snapshot_label"]) if not hhi_df.empty else pd.DataFrame()).to_excel(
         writer, sheet_name="Population_HHI", index=False
+    )
+    (psi_df.drop(columns=["snapshot_label"]) if not psi_df.empty else pd.DataFrame()).to_excel(
+        writer, sheet_name="Population_PSI", index=False
+    )
+    (psi_detail_df if not psi_detail_df.empty else pd.DataFrame()).to_excel(
+        writer, sheet_name="Population_PSI_Detail", index=False
     )
     selected_portfolio_odr.to_excel(writer, sheet_name="Portfolio_ODR", index=False)
     pd.DataFrame(selected_overall_rows).to_excel(writer, sheet_name="ChiSquare_Overall", index=False)
@@ -3875,7 +4108,7 @@ exp1, exp2, exp3 = st.columns(3)
 with exp1:
     with st.container(border=True):
         st.markdown(f"**Active Variable Data (`{selected_variable}`)**")
-        st.caption("16-sheet Excel workbook: IV/AUC/Gini trends, segment totals, ODR matrix, account share, HHI concentration, cut-offs, chi-square tests, consecutive ODR ratios, and crossovers.")
+        st.caption("18-sheet Excel workbook: IV/AUC/Gini trends, segment totals, ODR matrix, account share, HHI concentration, PSI stability, cut-offs, chi-square tests, consecutive ODR ratios, and crossovers.")
         st.download_button(
             f"Download {selected_variable} workbook (.xlsx)",
             data=selected_output.getvalue(),
@@ -3900,12 +4133,13 @@ with exp2:
 with exp3:
     with st.container(border=True):
         st.markdown(f"**Plots, Deck & Findings (`{selected_variable}`)**")
-        st.caption("Generates an executive PowerPoint deck (.pptx), interactive HTML report, and ZIP bundle with all 14 high-res PNG plots, deck, and governance findings.")
+        st.caption("Generates an executive PowerPoint deck (.pptx), interactive HTML report, and ZIP bundle with all 15 high-res PNG plots, deck, and governance findings.")
 
         bundle_sig = (
             config_key,
             selected_variable,
-            active_manual.get("source_label") if active_manual else "pooled_cart"
+            active_manual.get("source_label") if active_manual else "pooled_cart",
+            str(psi_base_snapshot)
         )
         cached_bundle = st.session_state.get("visual_export_cache")
 
@@ -3927,7 +4161,9 @@ with exp3:
                     cross_df=selected_cross,
                     ratio_summary_df=ratio_summary_df,
                     hhi_df=hhi_df,
-                    overall_hhi=overall_hhi
+                    overall_hhi=overall_hhi,
+                    psi_df=psi_df,
+                    psi_base_snapshot=psi_base_snapshot
                 )
                 export_figs = build_export_figures(
                     variable=selected_variable,
@@ -3942,7 +4178,9 @@ with exp3:
                     box_data=box_data,
                     ratio_df=ratio_df,
                     ratio_summary_df=ratio_summary_df,
-                    hhi_df=hhi_df
+                    hhi_df=hhi_df,
+                    psi_df=psi_df,
+                    psi_base_snapshot=psi_base_snapshot
                 )
                 findings_md = build_findings_markdown(selected_variable, overview_dict, exec_findings)
                 report_tables = {
@@ -3953,6 +4191,10 @@ with exp3:
                     "Population Concentration (HHI & Normalized HHI)": (
                         hhi_df[["snapshot", "segments", "population", "hhi", "hhi_10000", "normalized_hhi"]]
                         if not hhi_df.empty else pd.DataFrame()
+                    ),
+                    "Population Stability Index (PSI)": (
+                        psi_df[["snapshot", "base_snapshot", "population", "psi", "status"]]
+                        if not psi_df.empty else pd.DataFrame()
                     ),
                     "Rank-Order Crossover Alerts": selected_cross
                 }
@@ -3970,7 +4212,9 @@ with exp3:
                         segment_summary=selected_segment_summary,
                         mapping_df=selected_mapping,
                         ratio_summary_df=ratio_summary_df,
-                        hhi_df=hhi_df
+                        hhi_df=hhi_df,
+                        psi_df=psi_df,
+                        psi_base_snapshot=psi_base_snapshot
                     )
                 except Exception as exc:
                     pptx_error = str(exc)
@@ -4034,7 +4278,10 @@ with exp3:
 # Optional live preview of generated findings right below the export cards
 cached_bundle = st.session_state.get("visual_export_cache")
 if cached_bundle and cached_bundle.get("sig") == (
-    config_key, selected_variable, active_manual.get("source_label") if active_manual else "pooled_cart"
+    config_key,
+    selected_variable,
+    active_manual.get("source_label") if active_manual else "pooled_cart",
+    str(psi_base_snapshot)
 ):
     with st.expander(f"Preview automated executive findings · {selected_variable}", expanded=True):
         for item in cached_bundle["findings"]:
