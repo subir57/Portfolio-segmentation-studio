@@ -4,7 +4,7 @@ numpy
 scikit-learn
 scipy
 plotly
-kaleido
+kaleido==0.2.1
 python-pptx
 openpyxl
 xlrd
